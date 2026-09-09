@@ -72,6 +72,96 @@ import shutil
 
 from matplotlib.colors import ListedColormap
 
+# Kongsberg .all Position datagram SOG is cm/s; KMALL SPO is m/s.
+_MS_TO_KNOTS = 1.9438444924406046
+_ALL_SOG_TO_KNOTS = 0.01 * _MS_TO_KNOTS
+_KMALL_UNAVAILABLE_SPEED_MPS = -1000.0
+
+
+def _datetime_to_epoch_sec(dt):
+    """Convert aware/naive datetime to comparable UTC epoch seconds."""
+    if not isinstance(dt, datetime.datetime):
+        return np.nan
+    if dt.tzinfo is not None:
+        return dt.timestamp()
+    return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+def _nearest_speed_kn(ping_dt, nav_epoch_sec, nav_speed_kn):
+    """Return nearest-in-time navigation speed (knots), or NaN if unavailable."""
+    if nav_epoch_sec is None or len(nav_epoch_sec) == 0:
+        return np.nan
+    ping_sec = _datetime_to_epoch_sec(ping_dt)
+    if not np.isfinite(ping_sec):
+        return np.nan
+    idx = int(np.searchsorted(nav_epoch_sec, ping_sec))
+    if idx <= 0:
+        nearest = 0
+    elif idx >= len(nav_epoch_sec):
+        nearest = len(nav_epoch_sec) - 1
+    else:
+        before = nav_epoch_sec[idx - 1]
+        after = nav_epoch_sec[idx]
+        nearest = idx - 1 if abs(ping_sec - before) <= abs(after - ping_sec) else idx
+    speed = float(nav_speed_kn[nearest])
+    return speed if np.isfinite(speed) else np.nan
+
+
+def _nav_speed_arrays_from_all_pos(pos_dict):
+    """Build sorted epoch-sec / knots arrays from parsed .all POS datagrams."""
+    if not pos_dict:
+        return np.array([]), np.array([])
+    times = []
+    speeds = []
+    for i in range(len(pos_dict)):
+        pos = pos_dict[i]
+        try:
+            dt = datetime.datetime.strptime(str(pos['DATE']), '%Y%m%d') + \
+                 datetime.timedelta(milliseconds=pos['TIME'])
+            sog_cm_s = float(pos['SOG'])
+            # Discard clearly invalid / unavailable SOG values.
+            if sog_cm_s < 0 or sog_cm_s >= 65535:
+                continue
+            times.append(_datetime_to_epoch_sec(dt))
+            speeds.append(sog_cm_s * _ALL_SOG_TO_KNOTS)
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not times:
+        return np.array([]), np.array([])
+    order = np.argsort(times)
+    return np.asarray(times, dtype=float)[order], np.asarray(speeds, dtype=float)[order]
+
+
+def _nav_speed_arrays_from_kmall_spo(spo_dict):
+    """Build sorted epoch-sec / knots arrays from KMALL #SPO datagrams."""
+    if not spo_dict or not isinstance(spo_dict, dict):
+        return np.array([]), np.array([])
+    sensor_list = spo_dict.get('sensorData') or []
+    if not sensor_list:
+        return np.array([]), np.array([])
+    times = []
+    speeds = []
+    for sensor in sensor_list:
+        if not isinstance(sensor, dict):
+            continue
+        try:
+            sog_mps = float(sensor.get('speedOverGround_mPerSec', np.nan))
+            if (not np.isfinite(sog_mps) or
+                    sog_mps <= _KMALL_UNAVAILABLE_SPEED_MPS + 1.0 or
+                    sog_mps < 0):
+                continue
+            dt = sensor.get('datetime')
+            if not isinstance(dt, datetime.datetime):
+                continue
+            times.append(_datetime_to_epoch_sec(dt))
+            speeds.append(sog_mps * _MS_TO_KNOTS)
+        except (TypeError, ValueError):
+            continue
+    if not times:
+        return np.array([]), np.array([])
+    order = np.argsort(times)
+    return np.asarray(times, dtype=float)[order], np.asarray(speeds, dtype=float)[order]
+
 
 def _qt_widget_is_alive(widget):
     """Return False if a Qt wrapper no longer has a valid underlying C++ object."""
@@ -407,6 +497,7 @@ def update_button_states(self):
         self.archive_data_btn.setEnabled(has_source_files or has_coverage_data)
 
     update_parameters_tab_visibility(self)
+    update_speed_tab_visibility(self)
 
 def _format_coord_3dec(ax_default_format_coord):
     """Return a formatter that shows x,y with 3 decimal places for the toolbar (avoids scientific notation)."""
@@ -433,13 +524,14 @@ def init_all_axes(self):
     init_pulseform_ax(self)
     init_swathmode_ax(self)
     init_frequency_ax(self)
+    init_speed_ax(self)
     init_data_ax(self)
     init_time_ax(self)
     # init_param_ax(self)
     # Set toolbar coordinate display to 3 decimal places (no scientific notation)
     for ax in [getattr(self, a, None) for a in [
             'swath_ax', 'hist_ax', 'backscatter_ax', 'pingmode_ax', 'pulseform_ax',
-            'swathmode_ax', 'frequency_ax', 'data_rate_ax1', 'data_rate_ax2', 'time_ax1']]:
+            'swathmode_ax', 'frequency_ax', 'speed_ax', 'data_rate_ax1', 'data_rate_ax2', 'time_ax1']]:
         _set_axis_coord_format_3dec(ax)
     # self.cbar_dict = {'swath': {'cax': self.cbar_ax1, 'ax': self.swath_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
     # 				  'data_rate': {'cax': self.cbar_ax2, 'ax': self.data_rate_ax1, 'clim': self.clim, 'loc': 2, 'tickloc': 'right'},
@@ -451,6 +543,7 @@ def init_all_axes(self):
                       'pulse_form': {'cax': None, 'ax': self.pulseform_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
                       'swath_mode': {'cax': None, 'ax': self.swathmode_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
                       'frequency': {'cax': None, 'ax': self.frequency_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
+                      'speed': {'cax': None, 'ax': self.speed_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
                       'ping_interval': {'cax': None, 'ax': self.data_rate_ax2, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'}}
 
     add_grid_lines(self)
@@ -532,6 +625,11 @@ def init_swathmode_ax(self):  # set initial swath mode parameters
 def init_frequency_ax(self):  # set initial frequency parameters
     # Use single subplot to fill entire canvas, matching depth plot when histogram is hidden
     self.frequency_ax = self.frequency_figure.add_subplot(111)
+
+
+def init_speed_ax(self):  # set initial speed plot parameters
+    self.speed_ax = self.speed_figure.add_subplot(111)
+    self.speed_clim = [0.0, 12.0]
 
 
 def init_data_ax(self):  # set initial data rate plot parameters
@@ -748,6 +846,57 @@ def has_raw_swath_sources(self):
     )
 
 
+def has_gsf_swath_sources(self):
+    """Return True when any .gsf file is listed in Raw Swath Sources."""
+    if hasattr(self, 'file_list'):
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            if not item:
+                continue
+            text = item.text().replace('\\', '/')
+            basename = os.path.basename(text).lower()
+            if basename.endswith('.gsf'):
+                return True
+
+    return any(
+        isinstance(fname, str) and fname.lower().endswith('.gsf')
+        for fname in getattr(self, 'filenames', [])
+        if fname and fname.strip()
+    )
+
+
+def _det_includes_gsf(det):
+    """True when a detection dict includes any GSF source filenames or GSF-only models."""
+    if not isinstance(det, dict):
+        return False
+    fnames = det.get('fname') or []
+    if any(_fname_is_gsf(f) for f in fnames):
+        return True
+    if fnames:
+        return False
+    models = det.get('model') or []
+    return bool(models) and any(str(m) == 'GSF' for m in models)
+
+
+def coverage_includes_gsf(self):
+    """True if raw sources or currently plotted coverage include any GSF data."""
+    if has_gsf_swath_sources(self):
+        return True
+    if _det_includes_gsf(getattr(self, 'det', None)):
+        return True
+    archive = getattr(self, 'det_archive', None)
+    if isinstance(archive, dict):
+        for det in archive.values():
+            if _det_includes_gsf(det):
+                return True
+    return False
+
+
+def should_show_speed_tab(self):
+    """Speed tab is Kongsberg .all/.kmall only; hide for GSF-only or mixed GSF sessions."""
+    return has_raw_swath_sources(self) and not coverage_includes_gsf(self)
+
+
 def _fname_is_gsf(fname):
     return isinstance(fname, str) and fname.lower().endswith('.gsf')
 
@@ -822,6 +971,20 @@ def update_parameters_tab_visibility(self):
     self.plot_tabs.setTabVisible(self.parameters_tab_index, show_parameters)
     if not show_parameters and self.plot_tabs.currentIndex() == self.parameters_tab_index:
         self.plot_tabs.setCurrentIndex(0)
+
+
+def update_speed_tab_visibility(self):
+    """Show Speed tab only for Kongsberg .all/.kmall sessions (no GSF, including mixed)."""
+    if not hasattr(self, 'plot_tabs') or not hasattr(self, 'speed_tab_index'):
+        return
+    show_speed = should_show_speed_tab(self)
+    self.plot_tabs.setTabVisible(self.speed_tab_index, show_speed)
+    if not show_speed and self.plot_tabs.currentIndex() == self.speed_tab_index:
+        self.plot_tabs.setCurrentIndex(0)
+    if not show_speed and hasattr(self, 'speed_ax'):
+        self.speed_ax.clear()
+        if hasattr(self, 'speed_canvas'):
+            self.speed_canvas.draw_idle()
 
 
 def save_index_file_enabled(self):
@@ -910,7 +1073,8 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
     try:
         primary_filters_active = bool(getattr(self, 'angle_gb', None) and self.angle_gb.isChecked()) or \
                                  bool(getattr(self, 'depth_gb', None) and self.depth_gb.isChecked()) or \
-                                 bool(getattr(self, 'bs_gb', None) and self.bs_gb.isChecked())
+                                 bool(getattr(self, 'bs_gb', None) and self.bs_gb.isChecked()) or \
+                                 bool(getattr(self, 'speed_gb', None) and self.speed_gb.isChecked())
         if primary_filters_active and hasattr(self, 'plot_tabs') and hasattr(self, 'clim_cbox') and self.plot_tabs.currentIndex() == 0:
             idx = self.clim_cbox.findText('Filtered data')
             all_data_idx = self.clim_cbox.findText('All data')
@@ -957,7 +1121,8 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
     try:
         primary_filters_on = (getattr(self, 'angle_gb', None) and self.angle_gb.isChecked()) or \
                              (getattr(self, 'depth_gb', None) and self.depth_gb.isChecked()) or \
-                             (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked())
+                             (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked()) or \
+                             (getattr(self, 'speed_gb', None) and self.speed_gb.isChecked())
         if primary_filters_on and getattr(self, 'plot_lim_gb', None) and not self.plot_lim_gb.isChecked():
             self.x_max = 0.0
             self.z_max = 0.0
@@ -1047,6 +1212,13 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
                 # DEBUG: failed to plot frequency
                 pass
 
+        # plot speed data (Kongsberg .all/.kmall with nav SOG only; hidden for GSF/mixed)
+        if should_show_speed_tab(self):
+            try:
+                plot_speed(self, self.det, is_archive=False)
+            except Exception:
+                pass
+
         # print('calling plot_data_rate')
         try:
             plot_data_rate(self, self.det, is_archive=False)
@@ -1117,6 +1289,7 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
     # GSF has no Depth Mode / Pulse Form / Frequency metadata — leave those plots blank
     if gsf_only or plotted_coverage_is_gsf_only(self):
         show_gsf_unsupported_mode_plots(self)
+    update_speed_tab_visibility(self)
     if self.verbose_logging:
         print('calling self.swath_canvas.draw()')
     self.swath_canvas.draw()  # final update for the swath canvas
@@ -1146,6 +1319,10 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
     if self.verbose_logging:
         print('calling self.frequency_canvas.draw()')
     self.frequency_canvas.draw()  # final update for the frequency canvas
+    if hasattr(self, 'speed_canvas'):
+        if self.verbose_logging:
+            print('calling self.speed_canvas.draw()')
+        self.speed_canvas.draw()
     add_data_rate_ping_interval_legend(self)
     if self.verbose_logging:
         print('calling self.data_canvas.draw()')
@@ -1278,7 +1455,7 @@ def add_plot_features(self, ax, is_archive=False):
                                    verticalalignment='center',
                                    horizontalalignment='center',
                                    bbox=dict(facecolor='white', edgecolor='none',
-                                            alpha=1, pad=0.0),
+                                            alpha=0.6, pad=0.0),
                                    clip_on=True)
                 wd_label.set_gid('overlay_wd_label')
     
@@ -1315,7 +1492,7 @@ def add_plot_features(self, ax, is_archive=False):
                 angle_label = ax.text(x_label_mag * ps, y_label_mag,
                                       str(int(angle)) + '\xb0',
                                       verticalalignment='center', horizontalalignment='center',
-                                      bbox=dict(facecolor='white', edgecolor='none', alpha=1, pad=0.0),
+                                      bbox=dict(facecolor='white', edgecolor='none', alpha=0.6, pad=0.0),
                                       clip_on=True)
                 angle_label.set_gid('overlay_angle_label')
     
@@ -1328,6 +1505,7 @@ def add_plot_features(self, ax, is_archive=False):
         angle_fil = ['None', self.min_angle_tb.text() + ' to ' + self.max_angle_tb.text() + '\u00b0']
         bs_fil = ['None', ('+' if float(self.min_bs_tb.text()) > 0 else '') + self.min_bs_tb.text() + ' to ' +
                   ('+' if float(self.max_bs_tb.text()) > 0 else '') + self.max_bs_tb.text() + ' dB']
+        speed_fil = ['None', self.min_speed_tb.text() + ' to ' + self.max_speed_tb.text() + ' kn']
         rtp_angle_fil = ['None', ('+' if float(self.rtp_angle_buffer_tb.text()) > 0 else '') + \
                          self.rtp_angle_buffer_tb.text() + '\u00b0']
         rtp_cov_fil = ['None', ('-' if float(self.rtp_cov_buffer_tb.text()) > 0 else '') + \
@@ -1336,6 +1514,7 @@ def add_plot_features(self, ax, is_archive=False):
                     'Depth filter (new): ': depth_fil[self.depth_gb.isChecked()],
                     'Depth filter (archive): ': depth_arc_fil[self.depth_gb.isChecked()],
                     'Backscatter filter: ': bs_fil[self.bs_gb.isChecked()],
+                    'Speed filter: ': speed_fil[self.speed_gb.isChecked()],
                     'Runtime angle buffer: ': rtp_angle_fil[self.rtp_angle_gb.isChecked()],
                     'Runtime coverage buffer: ': rtp_cov_fil[self.rtp_cov_gb.isChecked()]}
 
@@ -1394,6 +1573,32 @@ def get_lasso_keep_idx(self, n_points, is_archive):
     if not excluded:
         return np.ones(n_points, dtype=bool)
     return np.array([i not in excluded for i in range(n_points)], dtype=bool)
+
+
+def get_speed_filter_idx(self, det, n_points):
+    """Boolean mask for optional Speed (knots) filter; length n_points (port+stbd)."""
+    idx = np.ones(n_points, dtype=bool)
+    if not getattr(self, 'speed_gb', None) or not self.speed_gb.isChecked():
+        return idx
+    try:
+        lims = [float(self.min_speed_tb.text()), float(self.max_speed_tb.text())]
+    except (TypeError, ValueError, AttributeError):
+        return idx
+
+    speed_ping = det.get('speed_kn') if isinstance(det, dict) else None
+    n_ping = len(det.get('fname', [])) if isinstance(det, dict) and det.get('fname') is not None else 0
+    if not speed_ping or n_ping == 0:
+        return np.zeros(n_points, dtype=bool)
+
+    c = np.asarray(list(speed_ping) + list(speed_ping), dtype=float)
+    if c.size != n_points:
+        if c.size > n_points:
+            c = c[:n_points]
+        else:
+            padded = np.full(n_points, np.nan, dtype=float)
+            padded[:c.size] = c
+            c = padded
+    return np.isfinite(c) & (c >= lims[0]) & (c <= lims[1])
 
 
 def apply_lasso_exclusion_verts(self, verts):
@@ -1535,6 +1740,8 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
         lims = [float(self.min_bs_tb.text()), float(self.max_bs_tb.text())]  # parsed BS is converted to dB
         bs_idx = np.logical_and(np.asarray(bs_all) >= lims[0], np.asarray(bs_all) <= lims[1])
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     if self.rtp_angle_gb.isChecked():  # get idx of angles outside the runtime parameter swath angle limits
         self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
 
@@ -1587,13 +1794,14 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, width_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, width_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # Update x and z max for axis resizing.
     # If Angle/Depth/Backscatter filters are enabled and custom plot limits are OFF,
     # scale to the filtered dataset bounds to avoid using unfiltered extremes.
     try:
-        primary_filters_active = self.angle_gb.isChecked() or self.depth_gb.isChecked() or self.bs_gb.isChecked()
+        primary_filters_active = self.angle_gb.isChecked() or self.depth_gb.isChecked() or self.bs_gb.isChecked() or \
+                                 (getattr(self, 'speed_gb', None) and self.speed_gb.isChecked())
     except Exception:
         primary_filters_active = False
 
@@ -2021,6 +2229,7 @@ def validate_filter_text(self):
         (getattr(self, 'width_gb', None), [self.min_width_tb, self.max_width_tb,
                                             self.min_width_arc_tb, self.max_width_arc_tb]),
         (getattr(self, 'bs_gb', None), [self.min_bs_tb, self.max_bs_tb]),
+        (getattr(self, 'speed_gb', None), [self.min_speed_tb, self.max_speed_tb]),
         (getattr(self, 'rtp_angle_gb', None), [self.rtp_angle_buffer_tb]),
         (getattr(self, 'rtp_cov_gb', None), [self.rtp_cov_buffer_tb]),
     ]
@@ -2054,6 +2263,7 @@ def add_ref_filter_text(self):
     angle_fil = ['None', self.min_angle_tb.text() + ' to ' + self.max_angle_tb.text() + '\u00b0']
     bs_fil = ['None', ('+' if float(self.min_bs_tb.text()) > 0 else '') + self.min_bs_tb.text() + ' to ' +
               ('+' if float(self.max_bs_tb.text()) > 0 else '') + self.max_bs_tb.text() + ' dB']
+    speed_fil = ['None', self.min_speed_tb.text() + ' to ' + self.max_speed_tb.text() + ' kn']
     rtp_angle_fil = ['None', ('+' if float(self.rtp_angle_buffer_tb.text()) > 0 else '') + \
                      self.rtp_angle_buffer_tb.text() + '\u00b0']  # user limit +/- buffer
     rtp_cov_fil = ['None', ('-' if float(self.rtp_cov_buffer_tb.text()) > 0 else '') + \
@@ -2062,6 +2272,7 @@ def add_ref_filter_text(self):
                 'Depth filter (new): ': depth_fil[self.depth_gb.isChecked()],
                 'Depth filter (archive): ': depth_arc_fil[self.depth_gb.isChecked()],
                 'Backscatter filter: ': bs_fil[self.bs_gb.isChecked()],
+                'Speed filter: ': speed_fil[self.speed_gb.isChecked()],
                 'Runtime angle buffer: ': rtp_angle_fil[self.rtp_angle_gb.isChecked()],
                 'Runtime coverage buffer: ': rtp_cov_fil[self.rtp_cov_gb.isChecked()]}
 
@@ -2391,7 +2602,10 @@ def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_n
                 self.det = det_new
                 update_log(self, f"Created new detection dictionary with {len(det_new['fname'])} soundings")
             else:
+                n_old = len(self.det.get('fname', []))
                 for key, value in det_new.items():
+                    if key not in self.det:
+                        self.det[key] = [np.nan] * n_old
                     self.det[key].extend(value)
                 update_log(self, "Appended new data to existing detection dictionary")
         elif num_new_files > 0:
@@ -2554,7 +2768,7 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
     # sort through .all and .kmall data dict and pull out outermost valid soundings, BS, and modes for each ping
     det_key_list = ['fname', 'model', 'datetime', 'date', 'time', 'sn',
                     'y_port', 'y_stbd', 'z_port', 'z_stbd', 'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd',
-                    'ping_mode', 'pulse_form', 'swath_mode', 'frequency',
+                    'ping_mode', 'pulse_form', 'swath_mode', 'frequency', 'speed_kn',
                     'max_port_deg', 'max_stbd_deg', 'max_port_m', 'max_stbd_m',
                     'tx_x_m', 'tx_y_m', 'tx_z_m',  'tx_r_deg', 'tx_p_deg', 'tx_h_deg',
                     'rx_x_m', 'rx_y_m', 'rx_z_m',  'rx_r_deg', 'rx_p_deg', 'rx_h_deg',
@@ -2585,6 +2799,13 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
         bs_scale = [1 if ftype == 'gsf' else 0.1, 1][key_idx]
         # bs_key = ['RS_BS', 'reflectivity2_dB'][key_idx]  # key for backscatter in dB TESTING KMALL REFLECTIVITY 2
         angle_key = ['RX_ANGLE', 'beamAngleReRx_deg'][key_idx]  # key for RX angle re RX array
+
+        if ftype == 'all':
+            nav_epoch_sec, nav_speed_kn = _nav_speed_arrays_from_all_pos(data[f].get('POS', {}))
+        elif ftype == 'kmall':
+            nav_epoch_sec, nav_speed_kn = _nav_speed_arrays_from_kmall_spo(data[f].get('SPO', {}))
+        else:
+            nav_epoch_sec, nav_speed_kn = np.array([]), np.array([])
 
         # Debug print removed
 
@@ -2661,6 +2882,7 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 det['datetime'].append(dt)
                 det['date'].append(dt.strftime('%Y-%m-%d'))
                 det['time'].append(dt.strftime('%H:%M:%S.%f'))
+                det['speed_kn'].append(_nearest_speed_kn(dt, nav_epoch_sec, nav_speed_kn))
                 det['swath_mode'].append(data[f]['XYZ'][p]['SWATH_MODE'])
                 try:
                     det['frequency'].append(data[f]['XYZ'][p]['FREQUENCY'])
@@ -2703,6 +2925,7 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 det['datetime'].append(dt)
                 det['date'].append(dt.strftime('%Y-%m-%d'))
                 det['time'].append(dt.strftime('%H:%M:%S.%f'))
+                det['speed_kn'].append(np.nan)
                 det['swath_mode'].append('NA')
                 det['frequency'].append('NA')
                 for k in ('max_port_deg', 'max_stbd_deg', 'max_port_m', 'max_stbd_m'):
@@ -2721,6 +2944,9 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 det['datetime'].append(data[f]['HDR'][p]['dgdatetime'])
                 det['date'].append(data[f]['HDR'][p]['dgdatetime'].strftime('%Y-%m-%d'))
                 det['time'].append(data[f]['HDR'][p]['dgdatetime'].strftime('%H:%M:%S.%f'))
+                det['speed_kn'].append(
+                    _nearest_speed_kn(data[f]['HDR'][p]['dgdatetime'], nav_epoch_sec, nav_speed_kn)
+                )
                 det['aps_num'].append(-1)  # need to clarify APS number in KMALL; append -1 as placeholder
                 det['aps_x_m'].append(0)  # not needed for KMALL; append 0 as placeholder
                 det['aps_y_m'].append(0)  # not needed for KMALL; append 0 as placeholder
@@ -3011,6 +3237,8 @@ def update_axes(self):
     self.pulseform_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set pulse form yaxis to same as swath_ax
     self.swathmode_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set swath mode yaxis to same as swath_ax
     self.frequency_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set frequency yaxis to same as swath_ax
+    if hasattr(self, 'speed_ax'):
+        self.speed_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)
     self.data_rate_ax1.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set data rate yaxis to same as swath_ax
     self.data_rate_ax2.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set ping rate yaxis to same as swath_ax
     self.hist_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set hist axis to same as swath_ax
@@ -3024,6 +3252,8 @@ def update_axes(self):
     self.pulseform_ax.set_xlim(-1 * self.swath_ax_margin * self.x_max, self.swath_ax_margin * self.x_max)
     self.swathmode_ax.set_xlim(-1 * self.swath_ax_margin * self.x_max, self.swath_ax_margin * self.x_max)
     self.frequency_ax.set_xlim(-1 * self.swath_ax_margin * self.x_max, self.swath_ax_margin * self.x_max)
+    if hasattr(self, 'speed_ax'):
+        self.speed_ax.set_xlim(-1 * self.swath_ax_margin * self.x_max, self.swath_ax_margin * self.x_max)
     self.data_rate_ax1.set_xlim(0, self.swath_ax_margin * self.dr_max)
     self.data_rate_ax2.set_xlim(0, self.swath_ax_margin * self.pi_max)
 
@@ -3046,6 +3276,7 @@ def update_axes(self):
     self.title_str_pulseform = 'Swath Width vs. Depth - Pulse Form\n' + sys_info_str
     self.title_str_swathmode = 'Swath Width vs. Depth - Swath Mode\n' + sys_info_str
     self.title_str_frequency = 'Swath Width vs. Depth - Frequency\n' + sys_info_str
+    self.title_str_speed = 'Swath Width vs. Depth - Speed\n' + sys_info_str
     self.title_str_timing = 'Attitude Datagram Time Comparison\n' + sys_info_str
 
     self.swath_figure.suptitle(self.title_str)
@@ -3055,6 +3286,8 @@ def update_axes(self):
     self.pulseform_figure.suptitle(self.title_str_pulseform)
     self.swathmode_figure.suptitle(self.title_str_swathmode)
     self.frequency_figure.suptitle(self.title_str_frequency)
+    if hasattr(self, 'speed_figure'):
+        self.speed_figure.suptitle(self.title_str_speed)
     self.data_figure.suptitle(self.title_str_data)
     self.time_figure.suptitle(self.title_str_timing)
 
@@ -3065,6 +3298,8 @@ def update_axes(self):
     self.pulseform_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
     self.swathmode_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
     self.frequency_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
+    if hasattr(self, 'speed_ax'):
+        self.speed_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
     self.hist_ax.set(xlabel='Pings')  #ylabel='Depth (m)')
     self.data_rate_ax1.set(xlabel='Data rate (MB/hr, from ping-to-ping bytes/s)', ylabel='Depth (m)')
     self.data_rate_ax2.set(xlabel='Ping interval (s, first swath of ping cycle)', ylabel='Depth (m)')
@@ -3134,6 +3369,9 @@ def update_axes(self):
     add_plot_features(self, self.swathmode_ax, is_archive=False)
     self.frequency_ax.invert_yaxis()  # invert the frequency y axis
     add_plot_features(self, self.frequency_ax, is_archive=False)
+    if hasattr(self, 'speed_ax'):
+        self.speed_ax.invert_yaxis()
+        add_plot_features(self, self.speed_ax, is_archive=False)
     self.data_rate_ax1.invert_yaxis()
     # self.data_rate_ax2.invert_yaxis()  # shared with data_rate_ax1
 
@@ -3163,7 +3401,8 @@ def update_plot_limits(self):
     try:
         primary_filters_on = (getattr(self, 'angle_gb', None) and self.angle_gb.isChecked()) or \
                              (getattr(self, 'depth_gb', None) and self.depth_gb.isChecked()) or \
-                             (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked())
+                             (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked()) or \
+                             (getattr(self, 'speed_gb', None) and self.speed_gb.isChecked())
         if primary_filters_on and getattr(self, 'plot_lim_gb', None) and not self.plot_lim_gb.isChecked():
             self.x_max_custom = 0.0
             self.z_max_custom = 0.0
@@ -3309,6 +3548,11 @@ def update_other_plot_layouts(self):
     self.frequency_ax.set_position(gs_frequency[0].get_position(self.frequency_figure))
     self.frequency_ax.set_subplotspec(gs_frequency[0])
 
+    if hasattr(self, 'speed_figure') and hasattr(self, 'speed_ax'):
+        gs_speed = gridspec.GridSpec(1, 1, figure=self.speed_figure, left=0.07, right=0.97, bottom=0.07, top=0.93)
+        self.speed_ax.set_position(gs_speed[0].get_position(self.speed_figure))
+        self.speed_ax.set_subplotspec(gs_speed[0])
+
     # Update data-rate layout (two side-by-side plots) to match top spacing in GUI/export.
     gs_data = gridspec.GridSpec(1, 2, figure=self.data_figure, left=0.07, right=0.97, bottom=0.07, top=0.93, wspace=0.20)
     self.data_rate_ax1.set_position(gs_data[0].get_position(self.data_figure))
@@ -3330,7 +3574,11 @@ def update_solid_color(self, field):  # launch solid color dialog and assign to 
 
 def add_grid_lines(self):
     # adjust gridlines for swath, histogram, and data rate plots
-    for ax in [self.swath_ax, self.backscatter_ax, self.pingmode_ax, self.pulseform_ax, self.swathmode_ax, self.frequency_ax, self.hist_ax, self.data_rate_ax1, self.data_rate_ax2, self.time_ax1]:
+    for ax in [self.swath_ax, self.backscatter_ax, self.pingmode_ax, self.pulseform_ax, self.swathmode_ax,
+               self.frequency_ax, getattr(self, 'speed_ax', None), self.hist_ax, self.data_rate_ax1,
+               self.data_rate_ax2, self.time_ax1]:
+        if ax is None:
+            continue
         if self.grid_lines_toggle_chk.isChecked():  # turn on grid lines
             # Make major (annotation-interval) lines more prominent than minor lines.
             ax.grid(which='major', linestyle='-', linewidth=0.8, color='black', alpha=0.85)
@@ -3368,7 +3616,7 @@ def add_WD_lines(self):
                                        verticalalignment='center',
                                        horizontalalignment='center',
                                        bbox=dict(facecolor='white', edgecolor='none',
-                                                 alpha=1, pad=0.0))
+                                                 alpha=0.6, pad=0.0))
 
         except:
             update_log(self, 'Failure plotting WD lines')
@@ -3398,7 +3646,7 @@ def add_nominal_angle_lines(self):
                     self.swath_ax.text(x_label_mag * ps, y_label_mag,
                                        str(int(n * angle_lines_int)) + '\xb0',
                                        verticalalignment='center', horizontalalignment='center',
-                                       bbox=dict(facecolor='white', edgecolor='none', alpha=1, pad=0.0))
+                                       bbox=dict(facecolor='white', edgecolor='none', alpha=0.6, pad=0.0))
 
         except:
             update_log(self, 'Failure plotting the swath angle lines')
@@ -3408,6 +3656,39 @@ def _safe_remove_cbar_dict_artist(cax):
     """Remove a stored legend/colorbar without failing if matplotlib already dropped it."""
     if cax is None:
         return
+    # Remove padded background inset used behind continuous colorbars
+    bg = getattr(cax, '_swath_bg_axes', None)
+    if bg is not None:
+        try:
+            bg.remove()
+        except (KeyError, ValueError, AttributeError, NotImplementedError):
+            pass
+        try:
+            delattr(cax, '_swath_bg_axes')
+        except Exception:
+            pass
+    bg_patch = getattr(cax, '_swath_bg_patch', None)
+    if bg_patch is not None:
+        try:
+            bg_patch.remove()
+        except (KeyError, ValueError, AttributeError, NotImplementedError):
+            pass
+        try:
+            delattr(cax, '_swath_bg_patch')
+        except Exception:
+            pass
+    cid = getattr(cax, '_swath_bg_cid', None)
+    if cid is not None:
+        try:
+            fig = getattr(getattr(cax, 'ax', None), 'figure', None) or getattr(cax, 'figure', None)
+            if fig is not None and fig.canvas is not None:
+                fig.canvas.mpl_disconnect(cid)
+        except Exception:
+            pass
+        try:
+            delattr(cax, '_swath_bg_cid')
+        except Exception:
+            pass
     try:
         cax.remove()
     except (KeyError, ValueError, AttributeError):
@@ -3416,6 +3697,60 @@ def _safe_remove_cbar_dict_artist(cax):
                 cax.ax.remove()
         except (KeyError, ValueError, AttributeError):
             pass
+
+
+def _style_legend_or_colorbar_background(artist, alpha=0.85, parent_ax=None):
+    """Apply a semi-transparent white mask behind a legend or colorbar."""
+    if artist is None:
+        return
+    try:
+        from matplotlib.legend import Legend
+        if isinstance(artist, Legend):
+            frame = artist.get_frame()
+            frame.set_facecolor('white')
+            frame.set_edgecolor('none')
+            frame.set_alpha(float(alpha))
+            return
+    except Exception:
+        pass
+
+    # Continuous colorbars: inset axes patch only covers the color strip.
+    # Place a slightly larger inset behind the colorbar so ticks/label also sit on a mask.
+    cax = getattr(artist, 'ax', None)
+    if cax is None or parent_ax is None:
+        return
+    try:
+        loc = 1
+        try:
+            # Prefer the colorbar's own axes locator location when available
+            locator = cax.get_axes_locator()
+            loc = getattr(locator, 'loc', 1) or 1
+        except Exception:
+            pass
+
+        bg = getattr(artist, '_swath_bg_axes', None)
+        if bg is None:
+            # Slightly wider/taller than the color strip inset (0.20 x 30%) for ticks + label;
+            # keep height close to 30% so the mask does not hang far below the colorbar.
+            bg = inset_axes(parent_ax, width=0.90, height='32%', loc=loc)
+            bg.set_xticks([])
+            bg.set_yticks([])
+            for spine in bg.spines.values():
+                spine.set_visible(False)
+            bg.set_navigate(False)
+            artist._swath_bg_axes = bg
+
+        bg.patch.set_facecolor('white')
+        bg.patch.set_alpha(float(alpha))
+        bg.patch.set_visible(True)
+        bg.patch.set_edgecolor('none')
+        try:
+            bg.set_zorder(max(parent_ax.get_zorder(), 1) + 1)
+            cax.set_zorder(bg.get_zorder() + 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def add_legend(self):
@@ -3442,7 +3777,7 @@ def add_legend(self):
                     # Discrete color legend for mode-based coloring
                     cbar = params['ax'].legend(handles=self.legend_handles, title=self.legend_label,
                                                fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                               loc=params['loc'])
+                                               loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
                 elif hasattr(self, 'clim') and self.clim:
                     # Colorbar for depth or backscatter
                     clim0, clim1 = self.clim[0], self.clim[1]
@@ -3467,7 +3802,7 @@ def add_legend(self):
                     h_dict = sort_legend_labels(self, params['ax'])
                     cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
                                                fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                               loc=params['loc'])
+                                               loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
             elif params['ax'] == self.backscatter_ax:
                 # Backscatter plot - always use backscatter colorbar
@@ -3506,7 +3841,7 @@ def add_legend(self):
                 pingmode_legend_handles = [patches.Patch(color=c, label=l) for l, c in pingmode_c_set.items()]
                 cbar = params['ax'].legend(handles=pingmode_legend_handles, title=pingmode_legend_label,
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'])
+                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
             elif params['ax'] == self.pulseform_ax:
                 # Pulse form plot - always use discrete color legend for pulse forms
@@ -3514,7 +3849,7 @@ def add_legend(self):
                 pulseform_legend_handles = [patches.Patch(color=c, label=l) for l, c in pulseform_c_set.items()]
                 cbar = params['ax'].legend(handles=pulseform_legend_handles, title='Pulse Form',
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'])
+                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
             elif params['ax'] == self.swathmode_ax:
                 # Swath mode plot - use actual color mapping if available, otherwise use default
@@ -3525,7 +3860,7 @@ def add_legend(self):
                 swathmode_legend_handles = [patches.Patch(color=c, label=l) for l, c in swathmode_c_set.items()]
                 cbar = params['ax'].legend(handles=swathmode_legend_handles, title='Swath Mode',
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'])
+                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
             elif params['ax'] == self.frequency_ax:
                 # Frequency plot - always use discrete color legend for frequencies
@@ -3535,15 +3870,32 @@ def add_legend(self):
                 frequency_legend_handles = [patches.Patch(color=c, label=l) for l, c in frequency_c_set.items()]
                 cbar = params['ax'].legend(handles=frequency_legend_handles, title='Frequency',
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'])
+                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
+
+            elif hasattr(self, 'speed_ax') and params['ax'] == self.speed_ax:
+                speed_clim = getattr(self, 'speed_clim', [0.0, 12.0])
+                if speed_clim[0] == speed_clim[1]:
+                    speed_clim = [speed_clim[0] - 0.5, speed_clim[1] + 0.5]
+                tickvalues = np.linspace(speed_clim[0], speed_clim[1], 11).tolist()
+                ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
+                cbaxes = inset_axes(params['ax'], width=0.20, height="30%", loc=params['loc'])
+                cbar = colorbar.ColorbarBase(
+                    cbaxes, cmap='rainbow', orientation='vertical',
+                    norm=colors.Normalize(speed_clim[0], speed_clim[1]),
+                    ticks=tickvalues, ticklocation=params['tickloc']
+                )
+                cbar.ax.tick_params(labelsize=self.cbar_font_size)
+                cbar.set_label(label='Speed (kn)', size=self.cbar_title_font_size)
+                cbar.set_ticklabels(ticklabels)
             
             else:
                 # Data rate plots - use solid color legend
                 h_dict = sort_legend_labels(self, params['ax'])
                 cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'])
+                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
+            _style_legend_or_colorbar_background(cbar, alpha=0.85, parent_ax=params['ax'])
             params['cax'] = cbar  # store this colorbar
 
     else:  # solid color for all plots when colorbar is disabled
@@ -3559,8 +3911,9 @@ def add_legend(self):
             h_dict = sort_legend_labels(self, params['ax'])
             cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
                                        fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                       loc=params['loc'])
+                                       loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
 
+            _style_legend_or_colorbar_background(cbar, alpha=0.85)
             params['cax'] = cbar  # store this colorbar
 
 
@@ -3709,6 +4062,10 @@ def save_all_plots(self):
             ('Swath_Mode', self.swathmode_figure),
             ('Frequency', self.frequency_figure),
         ])
+    if hasattr(self, 'speed_figure') and should_show_speed_tab(self):
+        plot_types.append(('Speed', self.speed_figure))
+    elif coverage_includes_gsf(self):
+        update_log(self, 'Skipping Speed export (available only for Kongsberg .all/.kmall sessions without GSF).')
     if getattr(self, 'timing_data_extracted', False):
         plot_types.append(('Timing', self.time_figure))
     if skip_gsf_mode_plots:
@@ -3758,12 +4115,13 @@ def save_all_plots(self):
                 'Pulse_Form': self.pulseform_ax,
                 'Swath_Mode': self.swathmode_ax,
                 'Frequency': self.frequency_ax,
+                'Speed': getattr(self, 'speed_ax', None),
                 'Timing': self.time_ax1
             }
             ax = ax_map.get(plot_type)
             
             # Store and re-apply axis limits to prevent expansion from angle/water depth lines
-            if ax and plot_type in ['Backscatter', 'Depth_Mode', 'Pulse_Form', 'Swath_Mode', 'Frequency']:
+            if ax and plot_type in ['Backscatter', 'Depth_Mode', 'Pulse_Form', 'Swath_Mode', 'Frequency', 'Speed']:
                 xlim = ax.get_xlim()
                 ylim = ax.get_ylim()
                 # Clip all plot elements to axis bounds to prevent bbox expansion
@@ -3782,7 +4140,7 @@ def save_all_plots(self):
             figure.tight_layout(pad=2.0, rect=[0, 0, 1, 0.97])
             
             # Re-apply layouts and limits for other plots to match Depth plot behavior
-            if plot_type in ['Backscatter', 'Depth_Mode', 'Pulse_Form', 'Swath_Mode', 'Frequency']:
+            if plot_type in ['Backscatter', 'Depth_Mode', 'Pulse_Form', 'Swath_Mode', 'Frequency', 'Speed']:
                 # Re-apply axis limits after tight_layout
                 ax.set_xlim(xlim)
                 ax.set_ylim(ylim)
@@ -4005,6 +4363,8 @@ def _collect_analysis_settings(self):
             'width_range_archive_m': {'min': self.min_width_arc_tb.text(), 'max': self.max_width_arc_tb.text()},
             'backscatter_filter_enabled': self.bs_gb.isChecked() if hasattr(self, 'bs_gb') else True,
             'backscatter_range_db': {'min': self.min_bs_tb.text(), 'max': self.max_bs_tb.text()},
+            'speed_filter_enabled': self.speed_gb.isChecked() if hasattr(self, 'speed_gb') else False,
+            'speed_range_kn': {'min': self.min_speed_tb.text(), 'max': self.max_speed_tb.text()},
             'ping_interval_filter_enabled': self.ping_int_gb.isChecked() if hasattr(self, 'ping_int_gb') else True,
             'ping_interval_range_sec': {'min': self.min_ping_int_tb.text(), 'max': self.max_ping_int_tb.text()},
             'point_count_limit_enabled': self.pt_count_gb.isChecked() if hasattr(self, 'pt_count_gb') else True,
@@ -4127,6 +4487,7 @@ def save_settings_info(self, save_dir, save_name):
             f.write(f"Depth Range (New): {self.min_depth_tb.text()} - {self.max_depth_tb.text()} m\n")
             f.write(f"Depth Range (Archive): {self.min_depth_arc_tb.text()} - {self.max_depth_arc_tb.text()} m\n")
             f.write(f"Backscatter Range: {self.min_bs_tb.text()} - {self.max_bs_tb.text()} dB\n")
+            f.write(f"Speed Range: {self.min_speed_tb.text()} - {self.max_speed_tb.text()} kn\n")
             f.write(f"Ping Interval Range: {self.min_ping_int_tb.text()} - {self.max_ping_int_tb.text()} sec\n")
             f.write(f"Max Plotted Points: {self.max_count_tb.text()}\n")
             f.write(f"Decimation Factor: {self.dec_fac_tb.text()}\n")
@@ -4233,6 +4594,7 @@ def _apply_analysis_settings(self, payload):
     width_new = filter_settings.get('width_range_new_m', {})
     width_arc = filter_settings.get('width_range_archive_m', {})
     bs_range = filter_settings.get('backscatter_range_db', {})
+    speed_range = filter_settings.get('speed_range_kn', {})
     ping_range = filter_settings.get('ping_interval_range_sec', {})
 
     if hasattr(self, 'angle_gb') and filter_settings.get('angle_filter_enabled') is not None:
@@ -4267,6 +4629,12 @@ def _apply_analysis_settings(self, payload):
         self.min_bs_tb.setText(str(bs_range.get('min')))
     if hasattr(self, 'max_bs_tb') and bs_range.get('max') is not None:
         self.max_bs_tb.setText(str(bs_range.get('max')))
+    if hasattr(self, 'speed_gb') and filter_settings.get('speed_filter_enabled') is not None:
+        self.speed_gb.setChecked(bool(filter_settings.get('speed_filter_enabled')))
+    if hasattr(self, 'min_speed_tb') and speed_range.get('min') is not None:
+        self.min_speed_tb.setText(str(speed_range.get('min')))
+    if hasattr(self, 'max_speed_tb') and speed_range.get('max') is not None:
+        self.max_speed_tb.setText(str(speed_range.get('max')))
     if hasattr(self, 'ping_int_gb') and filter_settings.get('ping_interval_filter_enabled') is not None:
         self.ping_int_gb.setChecked(bool(filter_settings.get('ping_interval_filter_enabled')))
     if hasattr(self, 'min_ping_int_tb') and ping_range.get('min') is not None:
@@ -4494,6 +4862,8 @@ def import_analysis_group(self):
         calc_coverage(self, params_only=False)
     else:
         refresh_plot(self, call_source='import_analysis_group')
+        if hasattr(self, 'plot_tabs'):
+            self.plot_tabs.setCurrentIndex(0)  # Depth tab
     update_log(self, f'Imported analysis group from {os.path.basename(json_path)}')
 
 
@@ -4509,6 +4879,8 @@ def clear_plot(self):
         self.swathmode_ax.clear()
     if hasattr(self, 'frequency_ax'):
         self.frequency_ax.clear()
+    if hasattr(self, 'speed_ax'):
+        self.speed_ax.clear()
     self.data_rate_ax1.clear()
     self.data_rate_ax2.clear()
     self.x_max = 1
@@ -4518,7 +4890,8 @@ def clear_plot(self):
     try:
         primary_filters = (getattr(self, 'angle_gb', None) and self.angle_gb.isChecked()) or \
                           (getattr(self, 'depth_gb', None) and self.depth_gb.isChecked()) or \
-                          (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked())
+                          (getattr(self, 'bs_gb', None) and self.bs_gb.isChecked()) or \
+                          (getattr(self, 'speed_gb', None) and self.speed_gb.isChecked())
         if primary_filters and getattr(self, 'plot_lim_gb', None) and not self.plot_lim_gb.isChecked():
             self.x_max = 0.0
             self.z_max = 0.0
@@ -4866,6 +5239,13 @@ def show_archive(self):
                 except:
                     print('failed to plot archive frequency')
 
+            if should_show_speed_tab(self):
+                try:
+                    plot_speed(self, self.det_archive[k], is_archive=True, det_name=k)
+
+                except Exception:
+                    print('failed to plot archive speed')
+
             # print('in show_archive, back from plot_data_rate')
             # print('in show_archive, n_plotted is now', n_plotted)
             self.swath_canvas.draw()
@@ -4874,6 +5254,8 @@ def show_archive(self):
             self.pulseform_canvas.draw()
             self.swathmode_canvas.draw()
             self.frequency_canvas.draw()
+            if hasattr(self, 'speed_canvas'):
+                self.speed_canvas.draw()
             self.data_canvas.draw()
             archive_key_count += 1
     except Exception as e:
@@ -5024,7 +5406,9 @@ def add_spec_lines_to_plot(self, ax):
             
             # Add legend if checkbox is checked
             if show_legend and legend_handles:
-                ax.legend(legend_handles, legend_labels, loc='upper left', fontsize=8)
+                spec_leg = ax.legend(legend_handles, legend_labels, loc='upper left', fontsize=8,
+                                     framealpha=0.85, facecolor='white', edgecolor='none')
+                _style_legend_or_colorbar_background(spec_leg, alpha=0.85)
                 # Debug: Log that legend was added
                 if hasattr(self, 'update_log'):
                     self.update_log(f"Added spec curve legend with {len(legend_handles)} curves")
@@ -5292,7 +5676,9 @@ def add_data_rate_ping_interval_legend(self):
         h_dict = sort_legend_labels(self, ax)
         if h_dict:
             params['cax'] = ax.legend(handles=h_dict.values(), labels=h_dict.keys(),
-                                      fontsize=font_size, title_fontsize=title_size, loc=loc)
+                                      fontsize=font_size, title_fontsize=title_size, loc=loc,
+                                      framealpha=0.85, facecolor='white', edgecolor='none')
+            _style_legend_or_colorbar_background(params['cax'], alpha=0.85)
         return
 
     style = getattr(self, '_data_rate_color_style', None)
@@ -5301,13 +5687,17 @@ def add_data_rate_ping_interval_legend(self):
         h_dict = sort_legend_labels(self, ax)
         if h_dict:
             params['cax'] = ax.legend(handles=h_dict.values(), labels=h_dict.keys(),
-                                      fontsize=font_size, title_fontsize=title_size, loc=loc)
+                                      fontsize=font_size, title_fontsize=title_size, loc=loc,
+                                      framealpha=0.85, facecolor='white', edgecolor='none')
+            _style_legend_or_colorbar_background(params['cax'], alpha=0.85)
         return
 
     if style.get('categorical'):
         handles = [patches.Patch(color=c, label=l) for l, c in style['cset'].items()]
         params['cax'] = ax.legend(handles=handles, title=style['legend_label'],
-                                  fontsize=font_size, title_fontsize=title_size, loc=loc)
+                                  fontsize=font_size, title_fontsize=title_size, loc=loc,
+                                  framealpha=0.85, facecolor='white', edgecolor='none')
+        _style_legend_or_colorbar_background(params['cax'], alpha=0.85)
         return
 
     clim0, clim1 = style['clim'][0], style['clim'][1]
@@ -5325,6 +5715,7 @@ def add_data_rate_ping_interval_legend(self):
     cbar.set_ticklabels(ticklabels)
     if style.get('invert_cbar'):
         cbar.ax.invert_yaxis()
+    _style_legend_or_colorbar_background(cbar, alpha=0.85, parent_ax=ax)
     params['cax'] = cbar
 
 
@@ -6013,7 +6404,10 @@ def plot_hist(self):
                           orientation='horizontal', label=labels, log=True, rwidth=0.40*len(labels))
 
         if self.colorbar_chk.isChecked():  # add colorbar
-            self.hist_legend = self.hist_ax.legend(fontsize=self.cbar_font_size, loc=self.cbar_loc, borderpad=0.03)
+            self.hist_legend = self.hist_ax.legend(
+                fontsize=self.cbar_font_size, loc=self.cbar_loc, borderpad=0.03,
+                framealpha=0.85, facecolor='white', edgecolor='none')
+            _style_legend_or_colorbar_background(self.hist_legend, alpha=0.85)
 
             for patch in self.hist_legend.get_patches():  # reduce size of patches to fit on narrow subplot
                 patch.set_width(5)
@@ -7186,6 +7580,8 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
         bs_idx = np.logical_and(np.greater_equal(np.asarray(bs_all), self.min_bs),
                                 np.less_equal(np.asarray(bs_all), self.max_bs))
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     # apply runtime parameter angle filter if enabled
     if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
         self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
@@ -7240,7 +7636,7 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # Determine color mode based on radio button selection
     if is_archive:
@@ -7444,6 +7840,8 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
         bs_idx = np.logical_and(np.greater_equal(np.asarray(bs_all), self.min_bs),
                                 np.less_equal(np.asarray(bs_all), self.max_bs))
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     # apply runtime parameter angle filter if enabled
     if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
         self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
@@ -7498,7 +7896,7 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # Determine color mode based on radio button selection
     if is_archive:
@@ -7684,6 +8082,8 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
         bs_idx = np.logical_and(np.greater_equal(np.asarray(bs_all), self.min_bs),
                                 np.less_equal(np.asarray(bs_all), self.max_bs))
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     # apply runtime parameter angle filter if enabled
     if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
         self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
@@ -7738,7 +8138,7 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # Determine color mode based on radio button selection
     if is_archive:
@@ -7942,6 +8342,8 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
         bs_idx = np.logical_and(np.greater_equal(np.asarray(bs_all), self.min_bs),
                                 np.less_equal(np.asarray(bs_all), self.max_bs))
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     # apply runtime parameter angle filter if enabled
     if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
         self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
@@ -7996,7 +8398,7 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # Determine color mode based on radio button selection
     if is_archive:
@@ -8263,6 +8665,8 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
         lims = [float(self.min_bs_tb.text()), float(self.max_bs_tb.text())]
         bs_idx = np.logical_and(np.asarray(bs_all) >= lims[0], np.asarray(bs_all) <= lims[1])
 
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
     if self.rtp_angle_gb.isChecked():  # get idx of angles outside the runtime parameter swath angle limits
         self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
         try:
@@ -8290,7 +8694,7 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
     # apply filter masks to x, z, angle, and bs fields
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
-        (angle_idx, depth_idx, bs_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
     # filter the data after storing the color data
     y_all = np.asarray(y_all)[filter_idx].tolist()
@@ -8372,6 +8776,167 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
         add_grid_lines(self)
         add_legend(self)
 
+    return len(z_all)
+
+
+def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detection dictionary'):
+    """Plot swath width vs depth colored by vessel speed (knots)."""
+    if is_archive and not self.show_data_chk_arc.isChecked():
+        return 0
+    if not is_archive and not self.show_data_chk.isChecked():
+        return 0
+    if not isinstance(det, dict) or not det.get('y_port') and not det.get('x_port'):
+        return 0
+
+    try:
+        y_all = det['y_port'] + det['y_stbd']
+    except Exception:
+        y_all = det['x_port'] + det['x_stbd']
+        det['y_port'] = deepcopy(det['x_port'])
+        det['y_stbd'] = deepcopy(det['x_stbd'])
+    z_all = det['z_port'] + det['z_stbd']
+    bs_all = det['bs_port'] + det['bs_stbd']
+    fname_all = det['fname'] + det['fname']
+    angle_all = (-1 * np.rad2deg(np.arctan2(y_all, z_all))).tolist()
+
+    speed_ping = det.get('speed_kn')
+    if not speed_ping or len(speed_ping) != len(det.get('fname', [])):
+        speed_ping = [np.nan] * len(det.get('fname', []))
+    c_all = list(speed_ping) + list(speed_ping)
+
+    dx_ping, dy_ping, dz_ping = adjust_depth_ref(det, depth_ref=self.ref_cbox.currentText().lower())
+    z_all = [z + dz for z, dz in zip(z_all, dz_ping + dz_ping)]
+    y_all = [y + dy for y, dy in zip(y_all, dy_ping + dy_ping)]
+
+    if is_archive:
+        use_speed_color = self.archive_data_color_by_type_radio.isChecked()
+        solid_color = self.color_arc
+    else:
+        use_speed_color = self.new_data_color_by_type_radio.isChecked()
+        solid_color = self.color
+
+    real_idx = np.logical_not(np.logical_or(np.isnan(y_all), np.isnan(z_all)))
+    angle_idx = np.ones(len(y_all), dtype=bool)
+    depth_idx = np.ones(len(y_all), dtype=bool)
+    bs_idx = np.ones(len(y_all), dtype=bool)
+    rtp_angle_idx = np.ones(len(y_all), dtype=bool)
+    rtp_cov_idx = np.ones(len(y_all), dtype=bool)
+
+    if self.angle_gb.isChecked():
+        lims = [float(self.min_angle_tb.text()), float(self.max_angle_tb.text())]
+        angle_idx = np.logical_and(np.abs(np.asarray(angle_all)) >= lims[0],
+                                   np.abs(np.asarray(angle_all)) <= lims[1])
+
+    if self.depth_gb.isChecked():
+        if is_archive:
+            lims = [float(self.min_depth_arc_tb.text()), float(self.max_depth_arc_tb.text())]
+        else:
+            lims = [float(self.min_depth_tb.text()), float(self.max_depth_tb.text())]
+        depth_idx = np.logical_and(np.asarray(z_all) >= lims[0], np.asarray(z_all) <= lims[1])
+
+    if self.bs_gb.isChecked():
+        lims = [float(self.min_bs_tb.text()), float(self.max_bs_tb.text())]
+        bs_idx = np.logical_and(np.asarray(bs_all) >= lims[0], np.asarray(bs_all) <= lims[1])
+
+    speed_idx = get_speed_filter_idx(self, det, len(y_all))
+
+    if self.rtp_angle_gb.isChecked():
+        self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
+        try:
+            if 'max_port_deg' in det and 'max_stbd_deg' in det:
+                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
+                                                   np.asarray(2 * det['max_port_deg']) + self.rtp_angle_buffer)
+                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
+                                                      -1 * np.asarray(2 * det['max_stbd_deg']) - self.rtp_angle_buffer)
+                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
+        except RuntimeError:
+            update_log(self, 'Failure comparing RX beam angles to runtime params; no angle filter applied')
+
+    if self.rtp_cov_gb.isChecked():
+        self.rx_cov_buffer = float(self.rtp_cov_buffer_tb.text())
+        try:
+            if 'max_port_m' in det and 'max_stbd_m' in det:
+                rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
+                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
+                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
+        except RuntimeError:
+            update_log(self, 'Failure comparing coverage to runtime params; no coverage filter applied')
+
+    lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
+    filter_idx = np.logical_and.reduce(
+        (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+
+    y_all = np.asarray(y_all)[filter_idx].tolist()
+    z_all = np.asarray(z_all)[filter_idx].tolist()
+    c_all = np.asarray(c_all, dtype=float)[filter_idx]
+    self.fnames_all = np.asarray(fname_all)[filter_idx].tolist()
+
+    if len(y_all) > 0:
+        self.x_max = max(self.x_max, max(abs(y) for y in y_all))
+        self.z_max = max(self.z_max, max(z_all))
+
+    self.n_points = len(y_all)
+    self.n_points_max = self.n_points_max_default
+    if self.pt_count_gb.isChecked() and self.max_count_tb.text():
+        self.n_points_max = float(self.max_count_tb.text())
+    if self.n_points_max == 0:
+        self.dec_fac_default = np.inf
+    else:
+        self.dec_fac_default = float(self.n_points / self.n_points_max) if self.n_points_max else 1.0
+    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
+    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    if self.dec_fac > 1:
+        step = int(self.dec_fac)
+        y_all = y_all[::step]
+        z_all = z_all[::step]
+        c_all = c_all[::step]
+        self.fnames_all = self.fnames_all[::step]
+
+    if len(z_all) == 0:
+        return 0
+
+    self.speed_ax.clear()
+    if use_speed_color:
+        valid = np.isfinite(c_all)
+        if np.any(valid):
+            c_valid = c_all[valid]
+            clim = [float(np.nanmin(c_valid)), float(np.nanmax(c_valid))]
+            if clim[0] == clim[1]:
+                clim = [clim[0] - 0.5, clim[1] + 0.5]
+            self.speed_clim = clim
+            self.h_speed = self.speed_ax.scatter(
+                np.asarray(y_all)[valid], np.asarray(z_all)[valid],
+                s=self.pt_size, c=c_valid, marker='o', alpha=self.pt_alpha, linewidths=0,
+                cmap='rainbow', vmin=clim[0], vmax=clim[1]
+            )
+            if np.any(~valid):
+                self.speed_ax.scatter(
+                    np.asarray(y_all)[~valid], np.asarray(z_all)[~valid],
+                    s=self.pt_size, c='lightgray', marker='o', alpha=self.pt_alpha, linewidths=0
+                )
+        else:
+            self.h_speed = self.speed_ax.scatter(
+                y_all, z_all, s=self.pt_size, c='lightgray', marker='o',
+                alpha=self.pt_alpha, linewidths=0
+            )
+            update_log(self, f'No valid speed values available for {det_name}; Speed plot shown in gray.')
+    else:
+        if hasattr(solid_color, 'red'):
+            c_solid = [(solid_color.red() / 255, solid_color.green() / 255,
+                        solid_color.blue() / 255, solid_color.alpha() / 255)] * len(y_all)
+        else:
+            c_solid = ['lightgray'] * len(y_all)
+        self.h_speed = self.speed_ax.scatter(
+            y_all, z_all, s=self.pt_size, c=c_solid, marker='o',
+            alpha=self.pt_alpha, linewidths=0
+        )
+
+    add_plot_features(self, self.speed_ax, is_archive)
+    add_spec_lines_to_plot(self, self.speed_ax)
+    add_grid_lines(self)
+    add_legend(self)
     return len(z_all)
 
 

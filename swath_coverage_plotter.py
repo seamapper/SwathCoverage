@@ -26,7 +26,7 @@ Key Features:
 - Interactive data exploration tools
 """
 # Version tracking for the application
-__version__ = "2026.24" 
+__version__ = "2026.27" 
 
 # BSD-3-Clause License
 #
@@ -385,6 +385,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.depth_gb,
                   self.width_gb,
                   self.bs_gb,
+                  self.speed_gb,
                   self.angle_lines_gb,
                   self.n_wd_lines_gb,
                   self.pt_count_gb,
@@ -429,6 +430,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.min_width_arc_tb, self.max_width_arc_tb,
                   self.min_width_tb, self.max_width_tb,
                   self.min_bs_tb, self.max_bs_tb,
+                  self.min_speed_tb, self.max_speed_tb,
                   self.rtp_angle_buffer_tb,
                   self.rtp_cov_buffer_tb,
                   self.max_count_tb,
@@ -1282,6 +1284,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.convert_pickle_btn.setEnabled(has_kong_files)
         
         update_parameters_tab_visibility(self)
+        update_speed_tab_visibility(self)
         
         # Update Save All Plots button color based on data availability
         self.update_save_plots_button_color()
@@ -1845,6 +1848,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.frequency_toolbar = NavigationToolbar(self.frequency_canvas, self)
         self.frequency_layout = BoxLayout([self.frequency_toolbar, self.frequency_canvas], 'v')
 
+        # Speed plot setup
+        self.speed_canvas_height = 14
+        self.speed_canvas_width = 12
+        self.speed_figure = Figure(figsize=(self.speed_canvas_width, self.speed_canvas_height))
+        self.speed_canvas = ResizableFigureCanvas(self.speed_figure)
+        self.speed_canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                                        QtWidgets.QSizePolicy.Policy.Expanding)
+        self.speed_toolbar = NavigationToolbar(self.speed_canvas, self)
+        self.speed_layout = BoxLayout([self.speed_toolbar, self.speed_canvas], 'v')
+
         # Data rate plot setup (smaller size for secondary plots)
         self.data_canvas_height = 10
         self.data_canvas_width = 10
@@ -1937,21 +1950,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plot_tab6_layout = self.frequency_layout
         self.plot_tab6.setLayout(self.plot_tab6_layout)
 
-        # set up tab 7: data rate
+        # set up tab 7: speed
+        self.plot_tab_speed = QtWidgets.QWidget()
+        self.plot_tab_speed.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding,
+                                          QtWidgets.QSizePolicy.Policy.MinimumExpanding)
+        self.plot_tab_speed_layout = self.speed_layout
+        self.plot_tab_speed.setLayout(self.plot_tab_speed_layout)
+
+        # set up tab 8: data rate
         self.plot_tab7 = QtWidgets.QWidget()
         self.plot_tab7.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding,
                                     QtWidgets.QSizePolicy.Policy.MinimumExpanding)
         self.plot_tab7_layout = self.data_layout
         self.plot_tab7.setLayout(self.plot_tab7_layout)
 
-        # set up tab 8: timing
+        # set up tab 9: timing
         self.plot_tab8 = QtWidgets.QWidget()
         self.plot_tab8.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding,
                                     QtWidgets.QSizePolicy.Policy.MinimumExpanding)
         self.plot_tab8_layout = self.time_layout
         self.plot_tab8.setLayout(self.plot_tab8_layout)
 
-        # set up tab 9: runtime parameters
+        # set up tab 10: runtime parameters
         self.plot_tab9 = QtWidgets.QWidget()
         self.plot_tab9.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                                      QtWidgets.QSizePolicy.Policy.Expanding)
@@ -1965,9 +1985,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plot_tabs.addTab(self.plot_tab4, 'Pulse Form')
         self.plot_tabs.addTab(self.plot_tab5, 'Swath Mode')
         self.plot_tabs.addTab(self.plot_tab6, 'Frequency')
+        self.plot_tabs.addTab(self.plot_tab_speed, 'Speed')
         self.plot_tabs.addTab(self.plot_tab7, 'Data Rate')
         self.plot_tabs.addTab(self.plot_tab8, 'Timing')
         self.plot_tabs.addTab(self.plot_tab9, 'Parameters')
+        self.speed_tab_index = self.plot_tabs.indexOf(self.plot_tab_speed)
         self.timing_tab_index = self.plot_tabs.indexOf(self.plot_tab8)
         self.parameters_tab_index = self.plot_tabs.indexOf(self.plot_tab9)
 
@@ -1977,16 +1999,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.extract_timing_chk.toggled.connect(lambda: update_timing_tab_visibility(self))
         update_timing_tab_visibility(self)
         update_parameters_tab_visibility(self)
+        update_speed_tab_visibility(self)
+        # Start on About; Depth is selected after coverage calc or analysis-group import
+        self.plot_tabs.setCurrentIndex(self.about_tab_index)
 
         self.center_layout = BoxLayout([self.plot_tabs], 'v')
         # Matplotlib canvases default to large minimum sizes from figure inches * dpi.
         for canvas in (self.swath_canvas, self.backscatter_canvas, self.pingmode_canvas,
                        self.pulseform_canvas, self.swathmode_canvas, self.frequency_canvas,
-                       self.data_canvas, self.time_canvas):
+                       self.speed_canvas, self.data_canvas, self.time_canvas):
             canvas.setMinimumSize(0, 0)
         for toolbar in (self.swath_toolbar, self.backscatter_toolbar, self.pingmode_toolbar,
                         self.pulseform_toolbar, self.swathmode_toolbar, self.frequency_toolbar,
-                        self.data_toolbar, self.time_toolbar):
+                        self.speed_toolbar, self.data_toolbar, self.time_toolbar):
             toolbar.setMinimumWidth(0)
         # self.center_layout.addStretch()
 
@@ -2378,6 +2403,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bs_gb.setToolTip('Hide data by reported backscatter amplitude (dB).\n\n'
                               'Acceptable min/max fall within [-inf inf] to accommodate anomalous data >0.')
 
+        # add custom vessel speed limits (knots; off by default)
+        min_speed_lbl = Label('Min:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        self.min_speed_tb = LineEdit('0', 40, 20, 'min_speed_tb',
+                                     'Set the minimum vessel speed (e.g., 0 knots)')
+        max_speed_lbl = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        self.max_speed_tb = LineEdit('14', 40, 20, 'max_speed_tb',
+                                     'Set the maximum vessel speed (e.g., 14 knots)')
+        self.min_speed_tb.setValidator(QDoubleValidator(0, float(self.max_speed_tb.text()), 2))
+        self.max_speed_tb.setValidator(QDoubleValidator(float(self.min_speed_tb.text()), np.inf, 2))
+        speed_layout = BoxLayout([min_speed_lbl, self.min_speed_tb, max_speed_lbl, self.max_speed_tb], 'h')
+        self.speed_gb = GroupBox('Speed (knots)', speed_layout, True, False, 'speed_gb')
+        self.speed_gb.setToolTip('Hide data by vessel speed over ground (knots).\n\n'
+                                 'Speed is taken from navigation SOG (#SPO in .kmall, Position SOG in .all).\n'
+                                 'Points without a valid speed are excluded when this filter is enabled.\n\n'
+                                 'Acceptable min/max fall within [0 inf].')
+
         # add custom ping interval limits
         min_ping_int_lbl = Label('Min:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
         self.min_ping_int_tb = LineEdit('0.25', 40, 20, 'min_ping_int_tb',
@@ -2624,7 +2665,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # set up tab 2: filtering options
         self.tab2 = QtWidgets.QWidget()
-        self.tab2_layout = BoxLayout([self.lasso_gb, self.angle_gb, self.depth_gb, self.width_gb, self.bs_gb, self.ping_int_gb, self.rtp_angle_gb,
+        self.tab2_layout = BoxLayout([self.lasso_gb, self.angle_gb, self.depth_gb, self.width_gb, self.bs_gb, self.speed_gb, self.ping_int_gb, self.rtp_angle_gb,
                                       self.rtp_cov_gb, self.pt_count_gb, self.swath_pkl_dec_gb], 'v')
         self.tab2_layout.addStretch()
         self.tab2.setLayout(self.tab2_layout)
@@ -3657,6 +3698,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 current_settings['min_bs'] = self.min_bs_tb.text()
             if hasattr(self, 'max_bs_tb'):
                 current_settings['max_bs'] = self.max_bs_tb.text()
+
+        if hasattr(self, 'speed_gb'):
+            current_settings['speed_enabled'] = self.speed_gb.isChecked()
+            if hasattr(self, 'min_speed_tb'):
+                current_settings['min_speed'] = self.min_speed_tb.text()
+            if hasattr(self, 'max_speed_tb'):
+                current_settings['max_speed'] = self.max_speed_tb.text()
         
         if hasattr(self, 'rtp_angle_gb'):
             current_settings['rtp_angle_enabled'] = self.rtp_angle_gb.isChecked()
@@ -3705,6 +3753,9 @@ class MainWindow(QtWidgets.QMainWindow):
         
         if hasattr(self, 'bs_gb') and self.bs_gb.isChecked():
             key_parts.append(f"bs:{self.min_bs_tb.text()}-{self.max_bs_tb.text()}")
+
+        if hasattr(self, 'speed_gb') and self.speed_gb.isChecked():
+            key_parts.append(f"speed:{self.min_speed_tb.text()}-{self.max_speed_tb.text()}")
         
         if hasattr(self, 'rtp_angle_gb') and self.rtp_angle_gb.isChecked():
             if hasattr(self, 'rtp_angle_buffer_tb'):

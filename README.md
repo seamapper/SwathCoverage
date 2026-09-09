@@ -76,15 +76,15 @@ A comprehensive GUI application for analyzing and visualizing multibeam echosoun
   - Add Directory with optional **Include Subdirectories** for Raw, Swath PKL, and Archive PKL
   - **Show Path** toggle and a text filter for each source list; typing a partial filename or path selects matching files for **Remove Selected**
   - Separate **Convert to Swath PKL** and **Convert to Archive PKL** groupboxes on the Raw tab
-- **Optional GSF Import**: Coverage-only `.gsf` support (depth, swath width, backscatter) via [mbtoolkit](https://github.com/oceanmapping/mbtoolkit); Depth Mode / Pulse Form / Frequency plots are blank for GSF-only sessions and omitted from Export Analysis
+- **Optional GSF Import**: Coverage-only `.gsf` support (depth, swath width, backscatter) via [mbtoolkit](https://github.com/oceanmapping/mbtoolkit); Depth Mode / Pulse Form / Frequency plots are blank for GSF-only sessions and omitted from Export Analysis; the **Speed** tab is hidden whenever any GSF is present (including mixed GSF + KMALL/ALL)
 - **Fast KMALL Processing**: Optional `.swathcov.idx` index sidecars, single-pass extraction, and plot-mode outermost-sounding reads (sidecars store datagram offsets only — **pyarrow is not required**)
 - **Corrupt-File Protection**: Bounded resynchronization, datagram-size/count validation, cancellation, and per-file parsing timeouts prevent malformed ALL/KMALL files from hanging the application
 - **Extract Timing** (optional): Parse SKM datagrams and show the Timing plot tab when enabled during coverage calculation
 - **Save Index** (optional): Keep KMALL index sidecars after **Calculate Coverage** for faster re-indexing; PKL conversion always removes sidecars
-- **Comprehensive Plotting**: Generate plots for depth, backscatter, depth mode, pulse form, swath mode, frequency, data rate, and timing
+- **Comprehensive Plotting**: Generate plots for depth, backscatter, depth mode, pulse form, swath mode, frequency, speed (knots), data rate, and timing
 - **Interactive Visualization**: Hover over data points to see the source filename in the status bar
 - **Coverage Trend Analysis**: Calculate, edit, digitize, and export swath coverage trends
-- **Data Filtering**: Filter by angle, depth, width, backscatter, ping interval, and runtime parameters
+- **Data Filtering**: Filter by angle, depth, width, backscatter, speed (knots), ping interval, and runtime parameters
 - **Archive Management**: Archive processed data for later comparison; **Add Archive PKL** / **Add Directory** auto-enable **Archive data** on the Plot tab and refresh the plot after load
 - **Archive Conversion from Raw Files**: **Convert to Archive PKL** can auto-calculate coverage first when needed
 - **Archive Conversion from Swath PKL**: **Convert to Archive PKL** on the Swath PKL tab converts loaded Swath PKL data directly to one Archive PKL
@@ -108,7 +108,7 @@ python swath_coverage_plotter.py
 
 **Method 2: Windows Executable**
 ```
-Swath_Coverage_Plotter_v2026.24.exe
+Swath_Coverage_Plotter_v2026.27.exe
 ```
 Executables are named `Swath_Coverage_Plotter_v` + version from the code.
 
@@ -141,7 +141,7 @@ Executables are named `Swath_Coverage_Plotter_v` + version from the code.
   - *Archive PKL*: file list with **Show Path** and partial-text selection filter; Archive PKL Management
   - *Spec Curve*: specification curve files
 - **Analysis & Plot Management** groupbox:
-  - **Export Analysis**: saves all plot images, `*_settings.txt`, and `*_analysis_group.json` (requires a cruise/description on the Plot tab). Includes process settings such as **Save Index** and **Extract Timing**. Remembers the last parent directory and save name for the next export in the same session or a later session.
+  - **Export Analysis**: saves all plot images, `*_settings.txt`, and `*_analysis_group.json` (requires a cruise/description on the Plot tab). Includes process settings such as **Save Index** and **Extract Timing**. Exports the **Speed** plot only when it was generated (KMALL/ALL sessions without GSF), at the same export dimensions as the Depth plot; otherwise Speed is skipped. Remembers the last parent directory and save name for the next export in the same session or a later session.
   - **Import Analysis Group**: loads saved source files and restores Plot/Filter/system settings from JSON
 - **Activity Log**: color-coded scrolling log
 - **Status area**:
@@ -149,7 +149,7 @@ Executables are named `Swath_Coverage_Plotter_v` + version from the code.
 
 Long-running operations (**Calculate Coverage**, **Scan Parameters Only**, **Convert to Swath PKL**, **Convert to Archive PKL**, and Swath PKL loading) show a **modal progress dialog** with the current filename and file count. The dialog closes automatically when processing finishes. Raw coverage parsing runs in a background worker and can be cancelled from the dialog.
 
-### Center Panel — Plots (up to 10 tabs; some hidden by data source)
+### Center Panel — Plots (up to 11 tabs; some hidden by data source)
 | Tab | Content | Visibility |
 |---|---|---|
 | Depth | Main swath coverage scatter plot, colored by depth | Always |
@@ -158,16 +158,21 @@ Long-running operations (**Calculate Coverage**, **Scan Parameters Only**, **Con
 | Pulse Form | CW vs. FM pulse form over time | Always (blank with an on-plot notice for **GSF-only** sessions) |
 | Swath Mode | Single vs. Dual swath over time | Always |
 | Frequency | Operating frequency over time | Always (blank with an on-plot notice for **GSF-only** sessions) |
+| Speed | Swath width vs depth, colored by vessel speed (knots) from nav SOG | Only for raw **KMALL/ALL** sessions with **no GSF** (hidden for GSF-only and mixed GSF + KMALL/ALL) |
 | Data Rate | Data acquisition rate over time | Always |
 | Timing | Ping interval / timing analysis | Only when **Extract Timing** is enabled during raw Kongsberg coverage calculation |
 | Parameters | Search controls + runtime parameter change table | Only when raw KMALL/ALL files are loaded in **Raw Swath Sources** |
-| About This Program | MAC logo, program name/version/freeze date, attributions, and NSF funding acknowledgments | Always |
+| About This Program | MAC logo, program name/version/freeze date, attributions, and NSF funding acknowledgments | Always (selected on startup) |
+
+On first launch the center panel opens on **About This Program**. After **Calculate Coverage** finishes or an **Import Analysis Group** completes (including when import auto-runs coverage), the view switches to the **Depth** tab.
 
 The **Parameters** tab combines search controls and the acquisition parameter table. Use **Search Parameters** to filter by depth mode, swath mode, pulse form, angles, coverage, frequency, and installation parameters, then click **Update Search**. Rows are in chronological order; cells that changed from the previous row are highlighted; the first row is never highlighted. **Save Search Log** exports the table as CSV (or plain text with a CSV body). Export Analysis also writes `acquisition_log.csv` from this table.
 
 When only Swath PKL or Archive PKL data are loaded, the **Data Rate** and **Timing** plots display an on-plot notice that those metrics are not calculated from PKL/archive sources.
 
 When only GSF data are plotted, **Depth Mode**, **Pulse Form**, and **Frequency** show *“This plot type is not supported with GSF files.”* **Export Analysis** skips those three images for GSF-only sessions.
+
+The **Speed** tab uses the same figure layout/dimensions as the Depth plot (without the optional histogram). Speed comes from navigation SOG (`.kmall` `#SPO`, `.all` Position SOG). **Export Analysis** writes a Speed PNG only when that plot was generated (KMALL/ALL without GSF); otherwise it does not attempt a Speed export.
 
 ### Right Panel — Controls (3 tabs, 300 px wide)
 
@@ -177,16 +182,17 @@ When only GSF data are plotted, **Depth Mode**, **Pulse Form**, and **Frequency*
 - Point style (color mode, single color, opacity, point size)
 - **Scale colormap to** (All data | Filtered data | Fixed limits | Custom Plot) with Min/Max color-limit fields for **Fixed limits**
 - **Use Custom Plot Limits** (depth min/max, swath width, data rate, ping interval): limit boxes auto-fill from loaded data; values apply on **Enter**
-- Swath angle reference lines
-- Water depth multiple lines
-- Other options: grid lines, colorbar, spec lines, histogram, **Show Coverage Trend**
+- Swath angle reference lines (labels near 90% along each ray; semi-transparent white label backgrounds)
+- Water depth multiple lines (same label placement/background styling)
+- Other options: grid lines, colorbar/legend (semi-transparent white mask behind discrete legends and continuous colorbars), spec lines, histogram, **Show Coverage Trend**
 
 #### Filter Tab
 - **Angle** filter (on by default): Min/Max degrees
 - **Depth (swath/archive)** filter (on): separate ranges for new and archive data
 - **Width (swath/archive)** filter (off by default): Min/Max width in meters
-- **Backscatter** filter (on): Min/Max dB
-- **Ping Interval** filter (on): Min/Max seconds
+- **Backscatter** filter (off by default): Min/Max dB
+- **Speed (knots)** filter (off by default): Min/Max knots (defaults 0–14); applies vessel SOG when available
+- **Ping Interval** filter (off by default): Min/Max seconds
 - **Hide angles near runtime limits** (on): angle buffer
 - **Hide coverage near runtime limits** (on): coverage buffer
 - **Limit plotted point count** (on): max points and decimation factor
@@ -303,9 +309,10 @@ Coverage-only GSF import uses the pure-Python GSF reader from [mbtoolkit](https:
 |---|---|
 | **Requirement** | `mbtoolkit/` or `mbtoolkit_gsf/` with `readers/base/pygsf.py` next to the project (or bundled in the exe) |
 | **What is imported** | Outermost valid beams: depth, across-track width, backscatter (BS), beam angles |
-| **What is not available** | Kongsberg runtime/install modes → Depth Mode, Pulse Form, and Frequency plots; Scan Parameters; Convert to Swath/Archive PKL from GSF |
+| **What is not available** | Kongsberg runtime/install modes → Depth Mode, Pulse Form, and Frequency plots; vessel SOG → Speed plot/tab; Scan Parameters; Convert to Swath/Archive PKL from GSF |
 | **If mbtoolkit is missing** | Add Files / Add Directory omit `*.gsf`; any `.gsf` paths are skipped with a log message pointing to the mbtoolkit repo |
 | **GSF-only plots** | Depth Mode / Pulse Form / Frequency show an on-plot notice; **Export Analysis** does not write those PNGs |
+| **Speed tab** | Hidden for GSF-only and for mixed GSF + KMALL/ALL; shown only when Raw sources are KMALL/ALL with no GSF. **Export Analysis** exports Speed only in that case |
 | **Executable builds** | `SwathCoveragePlotter.spec` bundles `mbtoolkit` / `mbtoolkit_gsf` automatically when present at build time |
 
 ### Building Executables (Optional)
@@ -330,7 +337,7 @@ build_swath_coverage_exe.bat
 build_kmall_exe.bat
 ```
 
-Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.24.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
+Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.27.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
 
 For **GSF support in the plotter executable**, place `mbtoolkit/` or `mbtoolkit_gsf/` (with `readers/base/pygsf.py`) next to `SwathCoveragePlotter.spec` before building. The build log reports whether mbtoolkit was included. Without it, the exe still builds but disables `.gsf` handling at runtime.
 
@@ -370,9 +377,10 @@ GSF files from other sonar vendors can be imported for coverage (depth / width /
 4. **Pulse Form**: Continuous Wave (CW) vs. Frequency Modulated (FM) pulse forms — not supported for GSF-only sessions
 5. **Swath Mode**: Single vs. Dual swath operation
 6. **Frequency**: Operating frequency over time — not supported for GSF-only sessions
-7. **Data Rate**: Data acquisition rate over time
-8. **Timing**: Ping interval and timing analysis (shown only when **Extract Timing** is enabled for raw Kongsberg processing)
-9. **Parameters**: Runtime parameter change table with highlighted diffs (shown only when raw KMALL/ALL files are loaded)
+7. **Speed**: Swath width vs depth colored by vessel speed (knots) from nav SOG — KMALL/ALL only; tab hidden (and not exported) for GSF or mixed GSF + KMALL/ALL; same export dimensions as Depth
+8. **Data Rate**: Data acquisition rate over time
+9. **Timing**: Ping interval and timing analysis (shown only when **Extract Timing** is enabled for raw Kongsberg processing)
+10. **Parameters**: Runtime parameter change table with highlighted diffs (shown only when raw KMALL/ALL files are loaded)
 
 ---
 
@@ -449,7 +457,7 @@ If an older `.swathcov.idx` file cannot be loaded (for example, because it was p
    - Confirm the archive file is not tiny/empty (for example, around 1 KB usually indicates no coverage data)
    - For plotter-created archives from raw files, **Convert to Archive PKL** now auto-calculates coverage if needed
    - For Swath PKL workflows, use **Swath PKL tab → Convert to Archive PKL** after loading PKL files
-   - Check active filters (angle/depth/width/backscatter/runtime) and temporarily disable them to verify raw plotting
+   - Check active filters (angle/depth/width/backscatter/speed/runtime) and temporarily disable them to verify raw plotting
 
 7. **Parameter change does not update the plot**
    - Press **Enter** in the field to commit the value (look for the amber border on uncommitted edits)
@@ -465,30 +473,34 @@ If an older `.swathcov.idx` file cannot be loaded (for example, because it was p
 10. **Parameters tab is missing**
    - The Parameters plot tab appears only when raw `.all` / `.kmall` files are listed under **Raw Swath Sources**
    - Use the **Search** tab to populate the Parameters table after raw data have been processed
+11. **Speed tab is missing**
+   - The Speed plot tab appears only for raw **KMALL/ALL** sessions with **no** `.gsf` in Raw sources or plotted coverage
+   - Mixed GSF + KMALL/ALL and GSF-only sessions hide the Speed tab; **Export Analysis** does not write a Speed PNG in those cases
+   - Speed requires navigation SOG in the raw files (`.kmall` `#SPO`, `.all` Position SOG)
 
-11. **GSF files are missing from Add Files / Add Directory**
+12. **GSF files are missing from Add Files / Add Directory**
    - Install [mbtoolkit](https://github.com/oceanmapping/mbtoolkit) as `mbtoolkit/` or `mbtoolkit_gsf/` next to the project so `readers/base/pygsf.py` is present
    - Restart the plotter; the Activity Log should report that GSF support is enabled
    - For a rebuilt Windows exe, mbtoolkit must be present at **build** time so `SwathCoveragePlotter.spec` can bundle it
 
-12. **Depth Mode / Pulse Form / Frequency blank for GSF**
+13. **Depth Mode / Pulse Form / Frequency blank for GSF**
    - Expected for GSF-only sessions (those plots need Kongsberg mode/frequency metadata)
    - **Export Analysis** skips those three PNGs when only GSF data are plotted
 
-13. **Calculate Coverage finishes instantly with 0 soundings / “No files parsed successfully”**
+14. **Calculate Coverage finishes instantly with 0 soundings / “No files parsed successfully”**
    - Check the **Activity Log** and terminal output for per-file errors (the log lists the first several failures)
    - Common cause: an incompatible `.swathcov.idx` sidecar from an older build — delete the sidecar next to the KMALL file or disable **Save Index** and run again; the reader rebuilds indexes automatically
    - `No module named 'pyarrow'` means an old index sidecar required `pyarrow`; you do **not** need to install `pyarrow` — restart and recalculate coverage so the sidecar is rebuilt
    - Verify network/UNC paths are reachable and the KMALL files are not empty
 
-14. **Import Analysis Group redraws archive data multiple times**
+15. **Import Analysis Group redraws archive data multiple times**
    - Current builds defer plot refreshes during import and refresh once at the end; archive PKL loading no longer triggers intermediate redraws
 
-15. **Archive PKL added but nothing plots**
+16. **Archive PKL added but nothing plots**
    - Adding archive PKL files should enable **Archive data** and refresh automatically; if the plot is still empty, confirm the archive file contains sounding data (not a tiny/empty PKL)
    - Ensure **Archive data** is checked on the Plot tab (it is turned on automatically when you add archive files)
 
-16. **Swath PKL added but nothing plots**
+17. **Swath PKL added but nothing plots**
    - **Swath Data** defaults to on; **Add PKL Files** re-enables it if you had turned it off
    - If you added PKLs via **Add Directory** or **Import Analysis Group** with **Swath Data** unchecked, re-check **Swath Data** on the Plot tab
 
@@ -504,6 +516,8 @@ If an older `.swathcov.idx` file cannot be loaded (for example, because it was p
 ## Version History
 
 ### Swath Coverage Plotter
+- **v2026.27**: Startup opens on **About This Program**; switches to **Depth** after **Calculate Coverage** or **Import Analysis Group**; semi-transparent masks behind plot legends/colorbars and behind swath-angle / water-depth-multiple labels
+- **v2026.26**: **Speed** plot tab (width vs depth colored by vessel SOG in knots) for KMALL/ALL only — hidden for GSF-only and mixed GSF + KMALL/ALL; **Export Analysis** includes Speed only when that plot was generated, at the same dimensions as Depth; **Speed (knots)** Filter tab control (off by default, Min 0 / Max 14); speed from `.kmall` `#SPO` / `.all` Position SOG
 - **v2026.24**: Fixed archive PKL auto-display after **Add Archive PKL** / **Add Directory** (plot refresh now runs when **Archive data** is auto-enabled); archive directory add routed through shared `load_archive_files` helper
 - **v2026.23**: KMALL `.swathcov.idx` sidecars no longer store a pandas `Index` (no `pyarrow` dependency); incompatible old sidecars are deleted and rebuilt automatically; per-file parse errors surfaced when 0/N files succeed; analysis group import uses a single deferred plot refresh and auto-runs coverage when raw files are loaded without existing soundings; stale processed-file tracking reconciled before coverage calculation; GUI parse options snapshotted on the main thread before background parsing
 - **v2026.20**: Optional **GSF** (`.gsf`) coverage-only import via [mbtoolkit](https://github.com/oceanmapping/mbtoolkit) (depth / width / BS); automatic mbtoolkit detection (UI and parsing skip GSF when absent); GSF-only Depth Mode / Pulse Form / Frequency plots show an unsupported notice and are omitted from Export Analysis; `SwathCoveragePlotter.spec` bundles mbtoolkit when present at build time

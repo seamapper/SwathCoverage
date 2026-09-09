@@ -667,6 +667,7 @@ def readKMALLswath(self, filename, print_updates=False, include_skm=False, parse
 			'cmnPart': km.mrz['cmnPart'],  # Add cmnPart to access swathsPerPing
 			'IOP': km.iop,
 			'IP': km.iip,
+			'SPO': getattr(km, 'spo', None) or {},
 			'start_byte': km.mrz['start_byte']}
 
 	data.update(data_xyz)  # add the XYZ data from either course (full swath data or pinginfo only)
@@ -1081,7 +1082,7 @@ class kmall_data(kmall):
 		return parsed
 
 	def extract_coverage_datagrams(self, read_mode='plot', include_skm=False, parse_params_only=False):
-		"""Single-pass extraction of IOP, IIP, MRZ, and optionally SKM datagrams."""
+		"""Single-pass extraction of IOP, IIP, MRZ, SPO, and optionally SKM datagrams."""
 		if self.Index is None:
 			self.load_or_index_file()
 
@@ -1091,10 +1092,12 @@ class kmall_data(kmall):
 		iop_list = []
 		iip_list = []
 		mrz_list = []
+		spo_list = []
 		skm_list = []
 
 		dg_handlers = {"b'#IOP'": ('iop', self.read_EMdgmIOP, iop_list),
-		               "b'#IIP'": ('iip', self.read_EMdgmIIP, iip_list)}
+		               "b'#IIP'": ('iip', self.read_EMdgmIIP, iip_list),
+		               "b'#SPO'": ('spo', self.read_EMdgmSPO, spo_list)}
 
 		for offset, msgtype in zip(self.msgoffset, self.msgtype):
 			check_cancel()
@@ -1123,6 +1126,7 @@ class kmall_data(kmall):
 		self.iop = self.listofdicts2dictoflists(iop_list)
 		self.iip = self.listofdicts2dictoflists(iip_list)
 		self.mrz = self.listofdicts2dictoflists(mrz_list)
+		self.spo = self.listofdicts2dictoflists(spo_list)
 		if include_skm:
 			self.skm = self.listofdicts2dictoflists(skm_list)
 
