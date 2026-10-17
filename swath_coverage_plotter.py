@@ -3983,8 +3983,17 @@ def _apply_dark_fusion_theme(app):
 
 
 if __name__ == '__main__':
-    import faulthandler
-    faulthandler.enable()
+    # PyInstaller windowed builds set stdout/stderr to None; Python 3.13 then
+    # raises RuntimeError on faulthandler.enable() and print().
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+    try:
+        import faulthandler
+        faulthandler.enable()
+    except Exception:
+        pass
     app = QtWidgets.QApplication(sys.argv)
     _apply_dark_fusion_theme(app)
 
