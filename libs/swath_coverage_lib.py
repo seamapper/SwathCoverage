@@ -42,13 +42,14 @@ Plot Types:
 
 from PyQt6 import QtWidgets, QtGui, QtCore
 from PyQt6.QtGui import QDoubleValidator, QColor
-from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QThread, QTimer, pyqtSignal
 
 from . import parseEM
 from .file_fun import *
 from .swath_fun import (readALLswath, readKMALLswath, readGSFswath, interpretMode,
                         adjust_depth_ref, remove_kmall_index_cache, gsf_support_available,
-                        mbtoolkit_gsf_missing_message)
+                        mbtoolkit_gsf_missing_message, kmall_sounding_valid_mask,
+                        outermost_valid_indices)
 from .parse_guard import reset_cancel, request_cancel, ParseGuardError, is_cancelled, begin_file_parse
 
 import matplotlib.pyplot as plt
@@ -56,7 +57,6 @@ import matplotlib.gridspec as gridspec
 from matplotlib import colors
 from matplotlib import colorbar
 from matplotlib import patches
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 
 from scipy.interpolate import interp1d, UnivariateSpline
 from time import process_time
@@ -240,22 +240,61 @@ def close_processing_progress_dialog(self):
     if not _qt_widget_is_alive(dialog):
         return
     try:
+        dialog.hide()
         dialog.close()
-        dialog.deleteLater()
     except RuntimeError:
         pass
 
 
-def _disconnect_coverage_parse_worker(self):
+def _disconnect_coverage_parse_worker(self, include_finished=True):
     """Stop worker signals from touching UI widgets after parsing completes."""
     worker = getattr(self, '_coverage_parse_worker', None)
     if worker is None:
         return
-    for signal in (worker.progress, worker.log_message, worker.finished_parse):
+    signals = [worker.progress, worker.log_message]
+    if include_finished:
+        signals.extend([worker.finished, worker.finished_parse])
+    for signal in signals:
         try:
             signal.disconnect()
         except (TypeError, RuntimeError):
             pass
+
+
+def _discard_coverage_parse_worker(self):
+    """Disconnect, wait, and drop the parse thread. Must not run inside its own slot."""
+    worker = getattr(self, '_coverage_parse_worker', None)
+    if worker is None:
+        return
+    _disconnect_coverage_parse_worker(self, include_finished=True)
+    try:
+        if worker.isRunning():
+            worker.wait(2000)
+    except RuntimeError:
+        pass
+    try:
+        worker.deleteLater()
+    except RuntimeError:
+        pass
+    if getattr(self, '_coverage_parse_worker', None) is worker:
+        self._coverage_parse_worker = None
+
+
+def _release_coverage_parse_worker(self):
+    """Keep the finished parse thread; only drop log/progress signals.
+
+    Destroying a QThread from its finished slot — even on a 0 ms timer —
+    can abort the process on Windows with no traceback. The next
+    Calculate Coverage call replaces it via _discard_coverage_parse_worker.
+    """
+    _disconnect_coverage_parse_worker(self, include_finished=False)
+    worker = getattr(self, '_coverage_parse_worker', None)
+    if worker is None:
+        return
+    try:
+        worker.parse_result = None
+    except RuntimeError:
+        pass
 
 
 def load_session_config():
@@ -280,6 +319,8 @@ def load_session_config():
         - use_pickle_files: Whether to use PKL files by default
         - last_xyz_dir: Directory for .xyz files
         - last_xyd_dir: Directory for .xyd files
+        - last_index_dir: Directory for KMALL index files
+        - use_custom_index_dir: Whether KMALL indexes use last_index_dir
     """
     config_file = os.path.join(os.path.expanduser("~"), ".swath_coverage_session.json")
     
@@ -293,7 +334,9 @@ def load_session_config():
         "last_pickle_dir": os.getcwd(),
         "use_pickle_files": True,
         "last_xyz_dir": os.getcwd(),
-        "last_xyd_dir": os.getcwd()
+        "last_xyd_dir": os.getcwd(),
+        "last_index_dir": "",
+        "use_custom_index_dir": False
     }
     
     try:
@@ -380,7 +423,7 @@ def setup(self):
     self.rtp_angle_buffer = 0  # +/- deg from runtime parameter swath angle limit to filter RX angles
     self.x_max = 0.0
     self.z_max = 0.0
-    self.model_list = ['EM 2040', 'EM 2042', 'EM 302', 'EM 304', 'EM 710', 'EM 712', 'EM 122', 'EM 124']
+    self.model_list = ['EM 2040', 'EM 2042', 'EM 2045', 'EM 302', 'EM 304', 'EM 710', 'EM 712', 'EM 122', 'EM 124']
     self.cmode_list = ['Depth', 'Backscatter', 'Depth Mode', 'Pulse Form', 'Swath Mode', 'Frequency', 'Solid Color']
     self.top_data_list = []
     self.clim_list = ['All data', 'Filtered data', 'Fixed limits', 'Custom Plot']
@@ -406,8 +449,10 @@ def setup(self):
     self.y_all = []
     self.trend_bin_centers = []
     self.trend_bin_means = []
+    self.trend_bin_counts = []
     self.trend_bin_centers_arc = []
     self.trend_bin_means_arc = []
+    self.trend_bin_counts_arc = []
 
     # acquisition parameter tracking info
     self.param_list = ['datetime', 'ping_mode', 'pulse_form', 'swath_mode',
@@ -455,18 +500,11 @@ def update_button_states(self):
         has_source_files = len(data_files) > 0
         kong_files = [f for f in self.filenames if f and f.strip() and f.lower().endswith(('.all', '.kmall'))]
         
-        # Check if there are new data files that haven't been processed yet
-        # A file is considered "new" if it's not in the processed lists
-        if len(data_files) > 0:
-            # Get just the filenames (without path) for comparison
-            current_data_files = [os.path.basename(f) for f in data_files]
-            
-            # Check if any of these files haven't been processed yet
-            # (not in fnames_scanned_params or fnames_plotted_cov)
-            unprocessed_files = [f for f in current_data_files 
-                               if f not in self.fnames_scanned_params and f not in self.fnames_plotted_cov]
-            
-            has_new_data_files = len(unprocessed_files) > 0
+        # Highlight Calculate Coverage only for source files not yet coverage-processed.
+        # Scan Parameters should not clear this; adding files should turn it back on.
+        if data_files:
+            processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov}
+            has_new_data_files = any(_coverage_parse_basename(f) not in processed for f in data_files)
     
     # Coverage must be calculated (det populated with sounding arrays) before archiving is allowed.
     has_coverage_data = (
@@ -479,10 +517,9 @@ def update_button_states(self):
     if hasattr(self, 'calc_coverage_btn'):
         self.calc_coverage_btn.setEnabled(has_files)
         
-        # Change button color based on whether new data files are available
+        # Highlight button text when new data files need processing
         if has_new_data_files:
-            # Yellow background with black text for new data files that need processing
-            self.calc_coverage_btn.setStyleSheet("QPushButton { background-color: yellow; color: black; font-weight: bold; }")
+            self.calc_coverage_btn.setStyleSheet("QPushButton { color: #E67E00; font-weight: bold; }")
         else:
             # Reset to default style when no new data files or files already processed
             self.calc_coverage_btn.setStyleSheet("")
@@ -817,12 +854,24 @@ def update_show_data_checks(self):
         self.spec_chk.setChecked(False)
 
 
+def _set_tab_visible_if_changed(tabs, index, visible):
+    """Avoid QTabWidget relayout unless visibility actually changes."""
+    visible = bool(visible)
+    try:
+        if tabs.isTabVisible(index) == visible:
+            return False
+    except Exception:
+        pass
+    tabs.setTabVisible(index, visible)
+    return True
+
+
 def update_timing_tab_visibility(self):
     """Show or hide the Timing plot tab based on Extract Timing checkbox state."""
     if not hasattr(self, 'plot_tabs') or not hasattr(self, 'timing_tab_index'):
         return
     show_timing = bool(getattr(self, 'extract_timing_chk', None) and self.extract_timing_chk.isChecked())
-    self.plot_tabs.setTabVisible(self.timing_tab_index, show_timing)
+    _set_tab_visible_if_changed(self.plot_tabs, self.timing_tab_index, show_timing)
     if not show_timing and self.plot_tabs.currentIndex() == self.timing_tab_index:
         self.plot_tabs.setCurrentIndex(0)
 
@@ -951,6 +1000,7 @@ def show_gsf_unsupported_mode_plots(self):
         plot_axes.append((self.frequency_ax, getattr(self, 'title_str_frequency', 'Frequency')))
 
     for ax, _title in plot_axes:
+        _clear_cbar_for_axis(self, ax)
         ax.clear()
         ax.set_xticks([])
         ax.set_yticks([])
@@ -958,7 +1008,7 @@ def show_gsf_unsupported_mode_plots(self):
             spine.set_visible(True)
         ax.text(0.5, 0.5, _GSF_UNSUPPORTED_PLOT_MSG,
                 transform=ax.transAxes, ha='center', va='center',
-                fontsize=12, wrap=True)
+                fontsize=12)
 
     self._gsf_mode_plots_unsupported = True
 
@@ -968,7 +1018,7 @@ def update_parameters_tab_visibility(self):
     if not hasattr(self, 'plot_tabs') or not hasattr(self, 'parameters_tab_index'):
         return
     show_parameters = has_raw_swath_sources(self)
-    self.plot_tabs.setTabVisible(self.parameters_tab_index, show_parameters)
+    _set_tab_visible_if_changed(self.plot_tabs, self.parameters_tab_index, show_parameters)
     if not show_parameters and self.plot_tabs.currentIndex() == self.parameters_tab_index:
         self.plot_tabs.setCurrentIndex(0)
 
@@ -978,10 +1028,11 @@ def update_speed_tab_visibility(self):
     if not hasattr(self, 'plot_tabs') or not hasattr(self, 'speed_tab_index'):
         return
     show_speed = should_show_speed_tab(self)
-    self.plot_tabs.setTabVisible(self.speed_tab_index, show_speed)
+    speed_vis_changed = _set_tab_visible_if_changed(self.plot_tabs, self.speed_tab_index, show_speed)
     if not show_speed and self.plot_tabs.currentIndex() == self.speed_tab_index:
         self.plot_tabs.setCurrentIndex(0)
-    if not show_speed and hasattr(self, 'speed_ax'):
+    if not show_speed and speed_vis_changed and hasattr(self, 'speed_ax'):
+        _clear_cbar_for_axis(self, self.speed_ax)
         self.speed_ax.clear()
         if hasattr(self, 'speed_canvas'):
             self.speed_canvas.draw_idle()
@@ -994,10 +1045,25 @@ def save_index_file_enabled(self):
     return True
 
 
+def kmall_index_dir(self):
+    """Return the custom KMALL index directory, or None to use sidecars next to sources."""
+    chk = getattr(self, 'index_dir_chk', None)
+    if chk is not None and not chk.isChecked():
+        return None
+    if chk is None and not getattr(self, 'use_custom_index_dir', False):
+        return None
+    path = ''
+    if hasattr(self, 'index_dir_tb'):
+        path = self.index_dir_tb.text().strip()
+    if not path:
+        path = (getattr(self, 'index_dir', '') or '').strip()
+    return path or None
+
+
 def cleanup_kmall_index_if_disabled(self, kmall_path):
     """Remove KMALL index sidecar when Save Index File is unchecked."""
     if kmall_path and str(kmall_path).lower().endswith('.kmall') and not save_index_file_enabled(self):
-        remove_kmall_index_cache(kmall_path)
+        remove_kmall_index_cache(kmall_path, index_dir=kmall_index_dir(self))
 
 
 def cleanup_kmall_indexes_if_disabled(self, kmall_paths):
@@ -1180,9 +1246,10 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
         # plot backscatter data
         try:
             plot_backscatter(self, self.det, is_archive=False)
-        except:
-            # DEBUG: failed to plot backscatter
-            pass
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print('failed to plot backscatter')
         
         if not gsf_only:
             # plot ping mode data
@@ -1430,6 +1497,9 @@ def add_plot_features(self, ax, is_archive=False):
         except Exception:
             pass
     
+    # Place overlay labels at 95% of the line/plot extent (clamped to stay on-plot).
+    label_frac = 0.95
+
     # Add water depth multiple lines if checked
     if self.n_wd_lines_gb.isChecked():  # plot WD lines if checked
         n_wd_lines_max = float(self.n_wd_lines_tb_max.text())
@@ -1443,12 +1513,12 @@ def add_plot_features(self, ax, is_archive=False):
                 wd_line.set_gid('overlay_wd_line')
                 
                 # add WD line labels (corrected from original add_WD_lines)
-                x_mag = 0.9 * n * n_wd_lines_int * self.z_max / 2  # set magnitude of text locations to 90% of line end
-                y_mag = 0.9 * self.z_max
+                x_mag = label_frac * n * n_wd_lines_int * self.z_max / 2  # set magnitude of text locations to 95% of line end
+                y_mag = label_frac * self.z_max
 
                 # keep text locations on the plot
-                if x_mag > 0.9 * self.x_max:
-                    x_mag = 0.9 * self.x_max
+                if x_mag > label_frac * self.x_max:
+                    x_mag = label_frac * self.x_max
                     y_mag = 2 * x_mag / (n * n_wd_lines_int)  # scale y location with limited x location
 
                 wd_label = ax.text(x_mag * ps, y_mag, str(n * n_wd_lines_int) + 'X',
@@ -1476,17 +1546,17 @@ def add_plot_features(self, ax, is_archive=False):
                 angle_line.set_gid('overlay_angle_line')
                 
                 # Add angle line labels (restored from add_nominal_angle_lines)
-                x_label_mag = 0.9 * x_line_mag  # set magnitude of text locations to 90% of line end
-                y_label_mag = 0.9 * y_line_mag
+                x_label_mag = label_frac * x_line_mag  # set magnitude of text locations to 95% of line end
+                y_label_mag = label_frac * y_line_mag
 
                 # keep text locations on the plot - improved logic to handle all angles
-                if x_label_mag > 0.9 * self.x_max:
-                    x_label_mag = 0.9 * self.x_max
+                if x_label_mag > label_frac * self.x_max:
+                    x_label_mag = label_frac * self.x_max
                     y_label_mag = x_label_mag / np.tan(np.radians(angle))
                 
                 # Additional check to ensure y_label_mag doesn't exceed plot bounds
-                if y_label_mag > 0.9 * self.z_max:
-                    y_label_mag = 0.9 * self.z_max
+                if y_label_mag > label_frac * self.z_max:
+                    y_label_mag = label_frac * self.z_max
                     x_label_mag = y_label_mag * np.tan(np.radians(angle))
 
                 angle_label = ax.text(x_label_mag * ps, y_label_mag,
@@ -1639,6 +1709,55 @@ def undo_lasso_exclusion(self):
         return False
     self.lasso_excluded_indices = history.pop()
     return True
+
+
+def apply_plot_point_limit_settings(self, n_points, is_archive=False, log_decimation=True):
+    """Set n_points_max and dec_fac from the Limit plotted point count controls.
+
+    When the groupbox is unchecked, all filtered soundings are plotted (no 50,000-point cap).
+    """
+    self.n_points = n_points
+    limit_on = bool(getattr(self, 'pt_count_gb', None) and self.pt_count_gb.isChecked())
+    if not limit_on:
+        self.n_points_max = n_points if n_points else self.n_points_max_default
+        self.dec_fac_default = 1.0
+        self.dec_fac_user = 1.0
+        self.dec_fac = 1.0
+        if log_decimation and n_points > self.n_points_max_default:
+            update_log(self, 'Large filtered sounding count (' + str(n_points) + ') may slow down plotting')
+        return
+
+    if getattr(self, 'max_count_tb', None) and self.max_count_tb.text():
+        self.n_points_max = float(self.max_count_tb.text())
+    else:
+        self.n_points_max = self.n_points_max_default
+
+    if self.n_points_max == 0:
+        if log_decimation:
+            update_log(self, 'Max plotting sounding count set equal to zero')
+        self.dec_fac_default = np.inf
+    else:
+        self.dec_fac_default = float(self.n_points / self.n_points_max) if self.n_points_max else 1.0
+
+    user_fac = 1.0
+    if getattr(self, 'dec_fac_tb', None) and self.dec_fac_tb.text():
+        try:
+            user_fac = float(self.dec_fac_tb.text())
+        except (TypeError, ValueError):
+            user_fac = 1.0
+    self.dec_fac_user = max(user_fac, 1)
+    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+
+    if not log_decimation:
+        return
+    if self.dec_fac_default > self.dec_fac_user:
+        update_log(self, 'Decimating' + (' archive' if is_archive else '') +
+                   ' data by factor of ' + "%.1f" % self.dec_fac +
+                   ' to keep plotted point count under ' + "%.0f" % self.n_points_max)
+    elif self.dec_fac_user > self.dec_fac_default and self.dec_fac_user > 1:
+        update_log(self, 'Decimating' + (' archive' if is_archive else '') +
+                   ' data by factor of ' + "%.1f" % self.dec_fac +
+                   ' per user input')
 
 
 def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='detection dictionary'):
@@ -1906,8 +2025,7 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
         self.legend_label = 'Depth (m)'
 
     elif cmode == 'backscatter':
-        # c_all = [int(bs) / 10 for bs in bs_all]  # convert to int, divide by 10 (BS reported in 0.1 dB)
-        c_all = [int(bs*10)/10 for bs in bs_all]  # BS stored in dB; convert to 0.1 precision
+        c_all = _bs_color_values(bs_all)
         print('cmode is backscatter, len c_all=', len(c_all))
         # print('c_all =', c_all)
         self.clim = [-50, -10]
@@ -2042,37 +2160,7 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
                         print(f'Using cached decimated data (saved processing time)')
     
     if not use_cached_data:
-        # get post-filtering number of points to plot and allowable maximum from default or user input (if selected)
-        self.n_points = len(y_all)
-        self.n_points_max = self.n_points_max_default
-
-        if self.pt_count_gb.isChecked() and self.max_count_tb.text():  # override default only if explicitly set by user
-            self.n_points_max = float(self.max_count_tb.text())
-
-        # default dec fac to meet n_points_max, regardless of whether user has checked box for plot point limits
-        if self.n_points_max == 0:
-            update_log(self, 'Max plotting sounding count set equal to zero')
-            self.dec_fac_default = np.inf
-        else:
-            self.dec_fac_default = float(self.n_points / self.n_points_max)
-
-        if self.dec_fac_default > 1 and not self.pt_count_gb.isChecked():  # warn user if large count may slow down plot
-            update_log(self, 'Large filtered sounding count (' + str(self.n_points) + ') may slow down plotting')
-
-        # get user dec fac as product of whether check box is checked (default 1)
-        self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-        self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
-
-        if self.dec_fac_default > self.dec_fac_user:  # warn user if default max limit was reached
-            update_log(self, 'Decimating' + (' archive' if is_archive else '') +
-                       ' data by factor of ' + "%.1f" % self.dec_fac +
-                       ' to keep plotted point count under ' + "%.0f" % self.n_points_max)
-
-        elif self.pt_count_gb.isChecked() and self.dec_fac_user > self.dec_fac_default and self.dec_fac_user > 1:
-            # otherwise, warn user if their manual dec fac was applied because it's more aggressive than max count
-            update_log(self, 'Decimating' + (' archive' if is_archive else '') +
-                       ' data by factor of ' + "%.1f" % self.dec_fac +
-                       ' per user input')
+        apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
         # print('before decimation, c_all=', c_all)
 
@@ -2194,27 +2282,17 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
                                              marker='o', alpha=self.pt_alpha, linewidths=0,
                                              vmin=vmin_val, vmax=vmax_val, cmap=self.cmap)
 
-        # data = numpy.random.random(100)
-        # bins = numpy.linspace(0, 1, 10)
-        # digitized = numpy.digitize(data, bins)
-        # bin_means = [data[digitized == i].mean() for i in range(1, len(bins))]
+    # save filtered coverage data for processing to export trend for Gap Filler
+    if is_archive:
+        self.y_all_arc = y_all
+        self.z_all_arc = z_all
+    else:
+        self.y_all = y_all
+        self.z_all = z_all
 
-        # bins = np.append(np.arange(0, max(z_all), 100), max(z_all))
-
-        # save filtered coverage data for processing to export trend for Gap Filler
-        if is_archive:
-            self.y_all_arc = y_all
-            self.z_all_arc = z_all
-        if not is_archive:
-            self.y_all = y_all
-            self.z_all = z_all
-
-        if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-            print('calling calc_coverage_trend from plot_coverage')
-            calc_coverage_trend(self, z_all, y_all, is_archive)
-
-    # toc = process_time()
-    # plot_time = toc - tic
+    if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
+        print('calling calc_coverage_trend from plot_coverage')
+        calc_coverage_trend(self, z_all, y_all, is_archive)
 
     return len(z_all)
 
@@ -2293,6 +2371,31 @@ def _coverage_parse_basename(path):
     return os.path.basename(normalize_stored_path(path))
 
 
+def _mark_loaded_sources_coverage_processed(self):
+    """Treat currently loaded raw sources as coverage-processed until new files are added."""
+    if not hasattr(self, 'fnames_plotted_cov') or self.fnames_plotted_cov is None:
+        self.fnames_plotted_cov = []
+    processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov}
+    exts = tuple(raw_swath_extensions())
+    for path in getattr(self, 'filenames', []) or []:
+        if not path or not str(path).strip() or not str(path).lower().endswith(exts):
+            continue
+        name = _coverage_parse_basename(path)
+        if name not in processed:
+            self.fnames_plotted_cov.append(name)
+            processed.add(name)
+
+
+def _kmall_parsed_xyz_has_detection_method(data):
+    """True if KMALL XYZ pings include detectionMethod aligned with detectionType."""
+    for ping in (data or {}).get('XYZ') or []:
+        types = ping.get('detectionType') or []
+        methods = ping.get('detectionMethod') or []
+        if len(types) > 0 and len(methods) == len(types):
+            return True
+    return False
+
+
 def _snapshot_coverage_parse_options(host):
     """Read GUI options on the main thread before background parsing."""
     use_pickle_chk = getattr(host, 'use_pickle_files_chk', None)
@@ -2301,6 +2404,7 @@ def _snapshot_coverage_parse_options(host):
         'use_pickle': bool(use_pickle_chk and use_pickle_chk.isChecked()),
         'extract_timing': bool(extract_timing_chk and extract_timing_chk.isChecked()),
         'save_index_file': save_index_file_enabled(host),
+        'index_dir': kmall_index_dir(host),
         'print_updates': bool(getattr(host, 'print_updates', False)),
     }
 
@@ -2348,6 +2452,18 @@ class CoverageParseWorker(QThread):
         self.fnames_new = fnames_new
         self.params_only = params_only
         self.parse_options = parse_options
+        self.parse_result = {
+            'data_new': {},
+            'skm_time': {},
+            'i': 0,
+            'f': -1,
+            'kmall_paths_attempted': [],
+            'cancelled': False,
+            'scanned_fnames': [],
+            'plotted_fnames': [],
+            'parse_errors': [],
+            'error': 'Parse worker did not finish',
+        }
 
     def run(self):
         reset_cancel()
@@ -2375,7 +2491,7 @@ class CoverageParseWorker(QThread):
                 'parse_errors': [],
                 'error': str(exc),
             }
-        self.finished_parse.emit(result)
+        self.parse_result = result
 
 
 def _coverage_parse_log(host, message):
@@ -2408,10 +2524,14 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
     parse_errors = []
     i = 0
     f = -1
+    wc_files_found = 0
     use_pickle = parse_options.get('use_pickle', False)
     extract_timing = parse_options.get('extract_timing', False)
     save_index_file = parse_options.get('save_index_file', True)
+    index_dir = parse_options.get('index_dir')
     print_updates = parse_options.get('print_updates', False)
+    if index_dir:
+        emit_log(f"Using KMALL index directory: {index_dir}")
 
     for f in range(num_new_files):
         fname_str = _coverage_parse_basename(fnames_new[f])
@@ -2436,14 +2556,19 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
 
                     if pickle_mtime > source_mtime:
                         try:
-                            data_new[i], status = load_pickle_file(host, pickle_file)
-                            emit_log(f"Loaded pickle file: {os.path.basename(pickle_file)} ({status})")
-                            i += 1
-                            scanned_fnames.append(fname_str)
-                            if not params_only:
-                                plotted_fnames.append(fname_str)
-                            emit_progress(f + 1)
-                            continue
+                            loaded, status = load_pickle_file(host, pickle_file)
+                            if (ftype == 'kmall' and not params_only and
+                                    not _kmall_parsed_xyz_has_detection_method(loaded)):
+                                emit_log(f"Pickle missing detectionMethod; re-parsing source: {fname_str}")
+                            else:
+                                data_new[i] = loaded
+                                emit_log(f"Loaded pickle file: {os.path.basename(pickle_file)} ({status})")
+                                i += 1
+                                scanned_fnames.append(fname_str)
+                                if not params_only:
+                                    plotted_fnames.append(fname_str)
+                                emit_progress(f + 1)
+                                continue
                         except Exception as exc:
                             emit_log(f"Failed to load pickle file, falling back to source: {exc}")
 
@@ -2462,7 +2587,8 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
                 data_new[i] = readKMALLswath(host, fnames_new[f], print_updates=print_updates,
                                              include_skm=include_skm, parse_params_only=params_only,
                                              read_mode='plot' if not params_only else 'param',
-                                             save_index_file=save_index_file)
+                                             save_index_file=save_index_file,
+                                             index_dir=index_dir)
                 kmall_processing_time = process_time() - kmall_start_time
                 file_size_mb = os.path.getsize(fnames_new[f]) / (1024 * 1024)
                 mode_str = 'plot' if not params_only else 'param'
@@ -2512,13 +2638,22 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
                 continue
 
             data_new[i]['fsize'] = os.path.getsize(fnames_new[f])
-            fname_wcd = fnames_new[f].replace('.kmall', '.kmwcd').replace('.all', '.wcd')
-            try:
+            fname_wcd = companion_watercolumn_path(fnames_new[f])
+            if fname_wcd:
                 data_new[i]['fsize_wc'] = os.path.getsize(fname_wcd)
-            except OSError:
+                wc_files_found += 1
+            else:
                 data_new[i]['fsize_wc'] = np.nan
 
-            emit_log(f"Successfully parsed {fname_str} ({data_new[i]['fsize'] / (1024 * 1024):.1f} MB)")
+            size_mb = data_new[i]['fsize'] / (1024 * 1024)
+            if fname_wcd:
+                wc_mb = data_new[i]['fsize_wc'] / (1024 * 1024)
+                emit_log(
+                    f"Successfully parsed {fname_str} ({size_mb:.1f} MB; "
+                    f"water column {os.path.basename(fname_wcd)} {wc_mb:.1f} MB)"
+                )
+            else:
+                emit_log(f"Successfully parsed {fname_str} ({size_mb:.1f} MB)")
             i += 1
             scanned_fnames.append(fname_str)
             if not params_only:
@@ -2539,6 +2674,9 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
 
         emit_progress(f + 1)
 
+    if i > 0:
+        emit_log(f"Linked water-column files for {wc_files_found}/{i} parsed swath file(s)")
+
     return {
         'data_new': data_new,
         'skm_time': skm_time,
@@ -2554,7 +2692,7 @@ def _run_coverage_file_parse(host, fnames_new, params_only, parse_options,
 
 def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_new_files, progress_prefix):
     """Complete coverage calculation on the GUI thread after background parsing."""
-    _disconnect_coverage_parse_worker(self)
+    _disconnect_coverage_parse_worker(self, include_finished=False)
     if num_new_files > 0:
         update_processing_progress(
             self,
@@ -2574,6 +2712,8 @@ def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_n
         self.fnames_scanned_params.extend(parse_result.get('scanned_fnames', []))
         if not params_only:
             self.fnames_plotted_cov.extend(parse_result.get('plotted_fnames', []))
+            if not parse_result.get('cancelled'):
+                _mark_loaded_sources_coverage_processed(self)
 
         parse_errors = parse_result.get('parse_errors', [])
         if parse_errors:
@@ -2624,15 +2764,18 @@ def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_n
         if not params_only:
             self.timing_data_extracted = bool(getattr(self, 'extract_timing_chk', None) and
                                               self.extract_timing_chk.isChecked())
+            # Show/hide tabs and switch to Depth before drawing so canvases have a
+            # real size. Changing tab visibility after canvas.draw() can AV on Windows.
             update_timing_tab_visibility(self)
+            update_parameters_tab_visibility(self)
+            update_speed_tab_visibility(self)
+            self.plot_tabs.setCurrentIndex(0)
 
             if det_new.get('fname'):
                 if not self.show_data_chk.isChecked():
                     self.show_data_chk.setChecked(True)
                 else:
                     refresh_plot(self, print_time=True, call_source='calc_coverage')
-
-            self.plot_tabs.setCurrentIndex(0)
         else:
             self.plot_tabs.setCurrentIndex(self.parameters_tab_index)
 
@@ -2642,15 +2785,31 @@ def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_n
 
         if hasattr(self, 'end_operation_log'):
             self.end_operation_log(operation_name, f"Processed {i}/{num_new_files} files successfully")
+        print('coverage finish: post-plot processing complete')
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        update_log(self, f'Coverage processing failed: {exc}')
+        if hasattr(self, 'end_operation_log'):
+            self.end_operation_log(operation_name, f'Failed: {exc}')
     finally:
-        if hasattr(self, 'calc_coverage_btn'):
-            self.calc_coverage_btn.setEnabled(True)
-        if hasattr(self, 'scan_params_btn'):
-            self.scan_params_btn.setEnabled(True)
-        self._coverage_parse_worker = None
-        update_button_states(self)
-        if hasattr(self, 'update_save_plots_button_color'):
-            self.update_save_plots_button_color()
+        _release_coverage_parse_worker(self)
+
+        def _after_coverage_finish():
+            try:
+                if hasattr(self, 'calc_coverage_btn'):
+                    self.calc_coverage_btn.setEnabled(True)
+                if hasattr(self, 'scan_params_btn'):
+                    self.scan_params_btn.setEnabled(True)
+                update_button_states(self)
+                if hasattr(self, 'update_save_plots_button_color'):
+                    self.update_save_plots_button_color()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            print('coverage finish: GUI wrap-up complete')
+
+        QTimer.singleShot(0, _after_coverage_finish)
 
 
 def calc_coverage(self, params_only=False):
@@ -2717,6 +2876,8 @@ def calc_coverage(self, params_only=False):
                 if hasattr(self, 'end_operation_log'):
                     self.end_operation_log(operation_name, "Already running")
                 return
+            if worker is not None:
+                _discard_coverage_parse_worker(self)
 
             reset_cancel()
             open_processing_progress_dialog(
@@ -2728,19 +2889,22 @@ def calc_coverage(self, params_only=False):
             self._coverage_parse_worker = CoverageParseWorker(
                 self, fnames_new, params_only, _snapshot_coverage_parse_options(self)
             )
-            self._coverage_parse_worker.log_message.connect(
+            worker = self._coverage_parse_worker
+            worker.log_message.connect(
                 lambda msg: _coverage_parse_log(self, msg),
                 Qt.ConnectionType.QueuedConnection,
             )
-            self._coverage_parse_worker.progress.connect(
+            worker.progress.connect(
                 lambda value, text: update_processing_progress(
                     self, value, text or None
                 ),
                 Qt.ConnectionType.QueuedConnection,
             )
-            self._coverage_parse_worker.finished_parse.connect(
-                lambda result: _finish_calc_coverage(
-                    self, result, params_only, operation_name, num_new_files, progress_prefix
+            worker.finished.connect(
+                lambda w=worker: _finish_calc_coverage(
+                    self,
+                    getattr(w, 'parse_result', {'error': 'Parse worker lost its result'}),
+                    params_only, operation_name, num_new_files, progress_prefix
                 ),
                 Qt.ConnectionType.QueuedConnection,
             )
@@ -2748,7 +2912,7 @@ def calc_coverage(self, params_only=False):
                 self.calc_coverage_btn.setEnabled(False)
             if hasattr(self, 'scan_params_btn'):
                 self.scan_params_btn.setEnabled(False)
-            self._coverage_parse_worker.start()
+            worker.start()
             return
 
         update_log(self, 'No unprocessed source files remain for this operation.')
@@ -2763,7 +2927,92 @@ def calc_coverage(self, params_only=False):
     if hasattr(self, 'update_save_plots_button_color'):
         self.update_save_plots_button_color()
 
+def _ip_record_after(ip_text, token):
+    """Return the comma-delimited field after token, or None if token is missing."""
+    if not ip_text or token not in ip_text:
+        return None
+    return ip_text.split(token, 1)[1].split(',')[0].strip()
+
+
+def _parse_trai_pose(record):
+    """Parse X/Y/Z/R/P/H from a TRAI_* installation record."""
+    pose = {'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'R': 0.0, 'P': 0.0, 'H': 0.0}
+    if not record:
+        return pose
+    text = record.lstrip(':')
+    for key in pose:
+        marker = key + '='
+        if marker not in text:
+            continue
+        raw = text.split(marker, 1)[1].split(';')[0].strip()
+        try:
+            pose[key] = float(raw)
+        except (TypeError, ValueError):
+            pass
+    return pose
+
+
+def parse_kmall_install_arrays(ip_text):
+    """Parse TX/RX pose, waterline, and serial number from KMALL IIP text.
+
+    Split-head systems use TRAI_TX1 / TRAI_RX1. Combined heads (EM2040C/P, EM2045)
+    use TRAI_HD1 for the single transducer.
+    """
+    tx_rec = None
+    rx_rec = None
+    for token in ('TRAI_TX1', 'TRAI_HD1', 'TRAI_TX2', 'TRAI_HD2'):
+        tx_rec = _ip_record_after(ip_text, token)
+        if tx_rec is not None:
+            break
+    for token in ('TRAI_RX1', 'TRAI_HD1', 'TRAI_RX2', 'TRAI_HD2'):
+        rx_rec = _ip_record_after(ip_text, token)
+        if rx_rec is not None:
+            break
+    tx = _parse_trai_pose(tx_rec)
+    rx = _parse_trai_pose(rx_rec)
+    wl_raw = _ip_record_after(ip_text, 'SWLZ=')
+    try:
+        wl_z = float(wl_raw) if wl_raw not in (None, '') else 0.0
+    except (TypeError, ValueError):
+        wl_z = 0.0
+    sn = _ip_record_after(ip_text, 'SN=') or 'NA'
+    return tx, rx, wl_z, sn
+
+
 # def sortDetections(self, data, print_updates=False):
+def _finite_float(value):
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(val):
+        return None
+    return val
+
+
+def _sounding_bs_value(xyz_ping, idx, primary_key, fallback_key=None, scale=1.0):
+    """Return scaled backscatter at idx, using fallback if the primary value is not finite."""
+    keys = [primary_key]
+    if fallback_key:
+        keys.append(fallback_key)
+    for key in keys:
+        vals = xyz_ping.get(key) or []
+        if idx >= len(vals):
+            continue
+        val = _finite_float(vals[idx])
+        if val is not None:
+            return val * scale
+    return np.nan
+
+
+def _bs_color_values(bs_all):
+    """Round backscatter to 0.1 dB without crashing on NaN/inf/None."""
+    arr = np.asarray(bs_all, dtype=float)
+    rounded = np.round(arr, 1)
+    rounded[~np.isfinite(rounded)] = np.nan
+    return rounded
+
+
 def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
     # sort through .all and .kmall data dict and pull out outermost valid soundings, BS, and modes for each ping
     det_key_list = ['fname', 'model', 'datetime', 'date', 'time', 'sn',
@@ -2800,10 +3049,19 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
         # bs_key = ['RS_BS', 'reflectivity2_dB'][key_idx]  # key for backscatter in dB TESTING KMALL REFLECTIVITY 2
         angle_key = ['RX_ANGLE', 'beamAngleReRx_deg'][key_idx]  # key for RX angle re RX array
 
+        kmall_tx = {'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'R': 0.0, 'P': 0.0, 'H': 0.0}
+        kmall_rx = {'X': 0.0, 'Y': 0.0, 'Z': 0.0, 'R': 0.0, 'P': 0.0, 'H': 0.0}
+        kmall_wl_z = 0.0
+        kmall_sn = 'NA'
         if ftype == 'all':
             nav_epoch_sec, nav_speed_kn = _nav_speed_arrays_from_all_pos(data[f].get('POS', {}))
         elif ftype == 'kmall':
             nav_epoch_sec, nav_speed_kn = _nav_speed_arrays_from_kmall_spo(data[f].get('SPO', {}))
+            ip_list = (data[f].get('IP') or {}).get('install_txt') or ['']
+            ip_text = ip_list[0] if isinstance(ip_list, (list, tuple)) else ip_list
+            if not isinstance(ip_text, str):
+                ip_text = ''
+            kmall_tx, kmall_rx, kmall_wl_z, kmall_sn = parse_kmall_install_arrays(ip_text)
         else:
             nav_epoch_sec, nav_speed_kn = np.array([]), np.array([])
 
@@ -2822,32 +3080,19 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                     # det[k].append(np.nan)  # NaN breaks plotting/colorscale steps later...
 
             else:  # sort port and stbd data
-                det_int = data[f]['XYZ'][p][det_int_key]  # get detection integers for this ping
+                xyz_ping = data[f]['XYZ'][p]
+                det_int = xyz_ping.get(det_int_key) or []
                 if not det_int:
                     continue
-                # print('********* ping', p, '************')
-                # print('det_int=', det_int)
-                # find indices of port and stbd outermost valid detections (detectionType = 0 for KMALL)
-                idx_port = 0  # start at port outer sounding
-                idx_stbd = len(det_int) - 1  # start at stbd outer sounding
-
-                while det_int[idx_port] > det_int_threshold and idx_port < len(det_int) - 1:
-                    idx_port = idx_port + 1  # move port idx to stbd if not valid
-
-                while det_int[idx_stbd] > det_int_threshold and idx_stbd > 0:
-                    idx_stbd = idx_stbd - 1  # move stdb idx to port if not valid
-
-                #if idx_port >= idx_stbd:
-                    #print('XYZ datagram for ping', p, 'has no valid soundings... continuing to next ping')
-                    #continue
-
-                #if print_updates and self.verbose_logging:
-                    #print('Found valid dets in ping', p, 'PORT i/Y/Z=', idx_port,
-                          #np.round(data[f]['XYZ'][p][across_key][idx_port]),
-                          #np.round(data[f]['XYZ'][p][depth_key][idx_port]),
-                          #'\tSTBD i/Y/Z=', idx_stbd,
-                          #np.round(data[f]['XYZ'][p][across_key][idx_stbd]),
-                          #np.round(data[f]['XYZ'][p][depth_key][idx_stbd]))
+                # Outermost valid detections: .all/.gsf RX_DET_INFO < 128;
+                # KMALL detectionType == 0 (normal) and detectionMethod > 0 (amp/phase).
+                if ftype == 'kmall':
+                    valid = kmall_sounding_valid_mask(det_int, xyz_ping.get('detectionMethod'))
+                else:
+                    valid = np.asarray(det_int) <= det_int_threshold
+                idx_port, idx_stbd = outermost_valid_indices(valid)
+                if idx_port is None:
+                    continue
 
                 # append swath data from appropriate keys/values in data dicts
                 det['fname'].append(data[f]['fname'].rsplit('/')[-1])  # store fname for each swath
@@ -2855,8 +3100,11 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 det['y_stbd'].append(data[f]['XYZ'][p][across_key][idx_stbd])
                 det['z_port'].append(data[f]['XYZ'][p][depth_key][idx_port])
                 det['z_stbd'].append(data[f]['XYZ'][p][depth_key][idx_stbd])
-                det['bs_port'].append(data[f]['XYZ'][p][bs_key][idx_port]*bs_scale)
-                det['bs_stbd'].append(data[f]['XYZ'][p][bs_key][idx_stbd]*bs_scale)
+                kmall_bs_fallback = 'reflectivity2_dB' if ftype == 'kmall' else None
+                det['bs_port'].append(_sounding_bs_value(
+                    xyz_ping, idx_port, bs_key, kmall_bs_fallback, bs_scale))
+                det['bs_stbd'].append(_sounding_bs_value(
+                    xyz_ping, idx_stbd, bs_key, kmall_bs_fallback, bs_scale))
                 det['rx_angle_port'].append(data[f]['XYZ'][p][angle_key][idx_port])
                 det['rx_angle_stbd'].append(data[f]['XYZ'][p][angle_key][idx_stbd])
 
@@ -2864,12 +3112,12 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
             try:
                 det['ping_mode'].append(data[f]['XYZ'][p]['PING_MODE'])
             except (KeyError, IndexError):
-                det['ping_mode'].append(0)  # Default value for KMALL files
+                det['ping_mode'].append('NA')
             
             try:
                 det['pulse_form'].append(data[f]['XYZ'][p]['PULSE_FORM'])
             except (KeyError, IndexError):
-                det['pulse_form'].append(0)  # Default value for KMALL files
+                det['pulse_form'].append('NA')
             det['fsize'].append(data[f]['fsize'])
             det['fsize_wc'].append(data[f]['fsize_wc'])
             # det['swath_mode'].append(data[f]['XYZ'][p]['SWATH_MODE'])
@@ -2952,32 +3200,21 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 det['aps_y_m'].append(0)  # not needed for KMALL; append 0 as placeholder
                 det['aps_z_m'].append(0)  # not needed for KMALL; append 0 as placeholder
 
-                # get first install param dg, assume no changes in file (have to stop logging to change install params)
-                ip_text = data[f]['IP']['install_txt'][0]
-
-                # get TX array offset text: EM304 = 'TRAI_TX1' and 'TRAI_RX1', EM2040P = 'TRAI_HD1', not '_TX1' / '_RX1'
-                # ip_tx1 = ip_text.split('TRAI_')[1].split(',')[0].strip()  # all heads/arrays split by comma
-                ip_tx1 = ip_text.split('TRAI_TX1')[1].split(',')[0].strip()  # all heads/arrays split by comma
-                det['tx_x_m'].append(float(ip_tx1.split('X=')[1].split(';')[0].strip()))  # get TX array X offset
-                det['tx_y_m'].append(float(ip_tx1.split('Y=')[1].split(';')[0].strip()))  # get TX array Y offset
-                det['tx_z_m'].append(float(ip_tx1.split('Z=')[1].split(';')[0].strip()))  # get TX array Z offset
-                det['tx_r_deg'].append(float(ip_tx1.split('R=')[1].split(';')[0].strip()))  # get TX array roll
-                det['tx_p_deg'].append(float(ip_tx1.split('P=')[1].split(';')[0].strip()))  # get TX array pitch
-                det['tx_h_deg'].append(float(ip_tx1.split('H=')[1].split(';')[0].strip()))  # get TX array heading
-
-                ip_rx1 = ip_text.split('TRAI_RX1')[1].split(',')[0].strip()  # all heads/arrays split by comma
-                det['rx_x_m'].append(float(ip_rx1.split('X=')[1].split(';')[0].strip()))  # get RX array X offset
-                det['rx_y_m'].append(float(ip_rx1.split('Y=')[1].split(';')[0].strip()))  # get RX array Y offset
-                det['rx_z_m'].append(float(ip_rx1.split('Z=')[1].split(';')[0].strip()))  # get RX array Z offset
-                det['rx_r_deg'].append(float(ip_rx1.split('R=')[1].split(';')[0].strip()))  # get RX array roll
-                det['rx_p_deg'].append(float(ip_rx1.split('P=')[1].split(';')[0].strip()))  # get RX array pitch
-                det['rx_h_deg'].append(float(ip_rx1.split('H=')[1].split(';')[0].strip()))  # get RX array heading
-
-                det['wl_z_m'].append(float(ip_text.split('SWLZ=')[-1].split(',')[0].strip()))  # get waterline Z offset
-
-                # get serial number from installation parameter: 'SN=12345'
-                sn = ip_text.split('SN=')[1].split(',')[0].strip()
-                det['sn'].append(sn)
+                # EM304 uses TRAI_TX1/TRAI_RX1; EM2040C/P and similar combined heads use TRAI_HD1.
+                det['tx_x_m'].append(kmall_tx['X'])
+                det['tx_y_m'].append(kmall_tx['Y'])
+                det['tx_z_m'].append(kmall_tx['Z'])
+                det['tx_r_deg'].append(kmall_tx['R'])
+                det['tx_p_deg'].append(kmall_tx['P'])
+                det['tx_h_deg'].append(kmall_tx['H'])
+                det['rx_x_m'].append(kmall_rx['X'])
+                det['rx_y_m'].append(kmall_rx['Y'])
+                det['rx_z_m'].append(kmall_rx['Z'])
+                det['rx_r_deg'].append(kmall_rx['R'])
+                det['rx_p_deg'].append(kmall_rx['P'])
+                det['rx_h_deg'].append(kmall_rx['H'])
+                det['wl_z_m'].append(kmall_wl_z)
+                det['sn'].append(kmall_sn)
 
                 # det['bytes'].append(0)  # bytes since last ping not handled yet for KMALL
                 # det['bytes'].append(data[f]['XYZ'][p]['BYTES_FROM_LAST_PING'])
@@ -3150,7 +3387,14 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
     if print_updates:
         print('\nDone sorting detections...')
 
-    # print('leaving sortDetectionsCoverage with det[frequency] =', det['frequency'])
+    bs_arr = np.asarray(det.get('bs_port', []) + det.get('bs_stbd', []), dtype=float)
+    if bs_arr.size:
+        finite = bs_arr[np.isfinite(bs_arr)]
+        if finite.size:
+            print(f'Backscatter values: {finite.size}/{bs_arr.size} finite, '
+                  f'range=[{float(np.min(finite)):.1f}, {float(np.max(finite)):.1f}] dB')
+        else:
+            print(f'Backscatter values: 0/{bs_arr.size} finite (none plottable)')
 
     return det
 
@@ -3215,6 +3459,48 @@ def _parse_swath_mode_improved(rt):
         return f'Dual Swath ({dual_swath_mode})'
 
 
+def _usable_title_part(text):
+    """Return stripped title text, or '' if the user did not provide a real value."""
+    if text is None:
+        return ''
+    part = str(text).strip()
+    if not part:
+        return ''
+    if part.lower() in ('n/a', 'na', 'ship name n/a', 'cruise n/a', 'cruise name n/a'):
+        return ''
+    return part
+
+
+def _plot_title_sys_info(self):
+    """Build 'Model - Ship - Description' using only provided, non-empty fields."""
+    custom = bool(getattr(self, 'custom_info_gb', None) and self.custom_info_gb.isChecked())
+    if custom:
+        model = _usable_title_part(self.model_cbox.currentText() if hasattr(self, 'model_cbox') else getattr(self, 'model_name', ''))
+        ship = _usable_title_part(self.ship_tb.text() if hasattr(self, 'ship_tb') else getattr(self, 'ship_name', ''))
+        cruise = _usable_title_part(self.cruise_tb.text() if hasattr(self, 'cruise_tb') else getattr(self, 'cruise_name', ''))
+        include_model = bool(getattr(self, 'show_model_chk', None) and self.show_model_chk.isChecked())
+        include_ship = bool(getattr(self, 'show_ship_chk', None) and self.show_ship_chk.isChecked())
+        include_cruise = bool(getattr(self, 'show_cruise_chk', None) and self.show_cruise_chk.isChecked())
+    else:
+        model = _usable_title_part(getattr(self, 'model_name', ''))
+        ship = _usable_title_part(getattr(self, 'ship_name', ''))
+        cruise = _usable_title_part(getattr(self, 'cruise_name', ''))
+        include_model = include_ship = include_cruise = True
+
+    parts = []
+    if include_model and model:
+        parts.append(model)
+    if include_ship and ship:
+        parts.append(ship)
+    if include_cruise and cruise:
+        parts.append(cruise)
+    return ' - '.join(parts)
+
+
+def _format_plot_title(heading, sys_info_str):
+    return heading if not sys_info_str else heading + '\n' + sys_info_str
+
+
 def update_axes(self):
     # adjust x and y axes and plot title
     update_system_info(self, self.det, force_update=False, fname_str_replace='_trimmed')
@@ -3257,27 +3543,18 @@ def update_axes(self):
     self.data_rate_ax1.set_xlim(0, self.swath_ax_margin * self.dr_max)
     self.data_rate_ax2.set_xlim(0, self.swath_ax_margin * self.pi_max)
 
-    # update plot title with default or custom combination of system info fields
-    if self.custom_info_gb.isChecked():  # include custom system info that is checked on
-        sys_info_list = [['', self.model_name][self.show_model_chk.isChecked()],
-                         ['', self.ship_name][self.show_ship_chk.isChecked()],
-                         ['', self.cruise_name][self.show_cruise_chk.isChecked()]]
-        print('got sys_info_list = ', sys_info_list)
-        sys_info_str = ' - '.join([str for str in sys_info_list if str != ''])
+    # update plot title with provided system info only (omit empty ship/description and extra ' - ')
+    sys_info_str = _plot_title_sys_info(self)
 
-    else:  # otherwise, default to all system info in the title
-        sys_info_str = ' - '.join([self.model_name, self.ship_name, self.cruise_name])
-
-    self.title_str = 'Swath Width vs. Depth\n' + sys_info_str
-    self.title_str_data = 'Data Rate vs. Depth\n' + sys_info_str
-    self.title_str_backscatter = 'Swath Width vs. Depth - Backscatter\n' + sys_info_str
-    self.title_str_pingmode = 'Swath Width vs. Depth - Depth Mode\n' + sys_info_str
-    
-    self.title_str_pulseform = 'Swath Width vs. Depth - Pulse Form\n' + sys_info_str
-    self.title_str_swathmode = 'Swath Width vs. Depth - Swath Mode\n' + sys_info_str
-    self.title_str_frequency = 'Swath Width vs. Depth - Frequency\n' + sys_info_str
-    self.title_str_speed = 'Swath Width vs. Depth - Speed\n' + sys_info_str
-    self.title_str_timing = 'Attitude Datagram Time Comparison\n' + sys_info_str
+    self.title_str = _format_plot_title('Swath Width vs. Depth', sys_info_str)
+    self.title_str_data = _format_plot_title('Data Rate vs. Depth', sys_info_str)
+    self.title_str_backscatter = _format_plot_title('Swath Width vs. Depth - Backscatter', sys_info_str)
+    self.title_str_pingmode = _format_plot_title('Swath Width vs. Depth - Depth Mode', sys_info_str)
+    self.title_str_pulseform = _format_plot_title('Swath Width vs. Depth - Pulse Form', sys_info_str)
+    self.title_str_swathmode = _format_plot_title('Swath Width vs. Depth - Swath Mode', sys_info_str)
+    self.title_str_frequency = _format_plot_title('Swath Width vs. Depth - Frequency', sys_info_str)
+    self.title_str_speed = _format_plot_title('Swath Width vs. Depth - Speed', sys_info_str)
+    self.title_str_timing = _format_plot_title('Attitude Datagram Time Comparison', sys_info_str)
 
     self.swath_figure.suptitle(self.title_str)
     self.backscatter_figure.suptitle(self.title_str_backscatter)
@@ -3652,6 +3929,16 @@ def add_nominal_angle_lines(self):
             update_log(self, 'Failure plotting the swath angle lines')
 
 
+def _clear_cbar_for_axis(self, ax):
+    """Detach any stored legend/colorbar for ax before the axis is cleared."""
+    if ax is None or not hasattr(self, 'cbar_dict'):
+        return
+    for params in self.cbar_dict.values():
+        if params.get('ax') is ax and params.get('cax'):
+            _safe_remove_cbar_dict_artist(params['cax'])
+            params['cax'] = None
+
+
 def _safe_remove_cbar_dict_artist(cax):
     """Remove a stored legend/colorbar without failing if matplotlib already dropped it."""
     if cax is None:
@@ -3699,6 +3986,53 @@ def _safe_remove_cbar_dict_artist(cax):
             pass
 
 
+def _cbar_inset_ax(ax, loc=1):
+    """Upper-right colorbar inset matching the original loc=1, 0.20-inch strip.
+
+    Uses axes-fraction coords instead of mpl_toolkits AnchoredSizeLocator, which
+    can access-violate on Windows when a Qt canvas is first shown or resized.
+    """
+    bg = getattr(ax, '_swath_bg_axes', None)
+    if bg is not None:
+        try:
+            bg.remove()
+        except Exception:
+            pass
+        ax._swath_bg_axes = None
+
+    # Original: inset_axes(..., width=0.20, height='30%', loc=1) with default
+    # borderpad ~0.5 em (~0.07 in). Convert that to axes fractions so the strip
+    # stays in the corner on screen and in exports.
+    fig_w, fig_h = ax.figure.get_size_inches()
+    pos = ax.get_position()
+    ax_w_in = float(pos.width) * float(fig_w)
+    ax_h_in = float(pos.height) * float(fig_h)
+    width_in = 0.20
+    pad_in = 0.07
+    height_frac = 0.30
+    if ax_w_in >= 0.5:
+        width_frac = width_in / ax_w_in
+        pad_x = pad_in / ax_w_in
+    else:
+        width_frac = 0.03
+        pad_x = 0.02
+    if ax_h_in >= 0.5:
+        pad_y = pad_in / ax_h_in
+    else:
+        pad_y = 0.02
+
+    loc_key = loc.lower() if isinstance(loc, str) else loc
+    if loc_key in (2, 'upper left'):
+        left, bottom = pad_x, 1.0 - height_frac - pad_y
+    elif loc_key in (3, 'lower left'):
+        left, bottom = pad_x, pad_y
+    elif loc_key in (4, 'lower right'):
+        left, bottom = 1.0 - width_frac - pad_x, pad_y
+    else:  # loc=1 upper right
+        left, bottom = 1.0 - width_frac - pad_x, 1.0 - height_frac - pad_y
+    return ax.inset_axes([left, bottom, width_frac, height_frac])
+
+
 def _style_legend_or_colorbar_background(artist, alpha=0.85, parent_ax=None):
     """Apply a semi-transparent white mask behind a legend or colorbar."""
     if artist is None:
@@ -3714,41 +4048,23 @@ def _style_legend_or_colorbar_background(artist, alpha=0.85, parent_ax=None):
     except Exception:
         pass
 
-    # Continuous colorbars: inset axes patch only covers the color strip.
-    # Place a slightly larger inset behind the colorbar so ticks/label also sit on a mask.
-    cax = getattr(artist, 'ax', None)
-    if cax is None or parent_ax is None:
-        return
+    # Style the colorbar axes patch only. A second stacked inset_axes behind the
+    # color strip was crashing Qt/Windows on the first paint after plotting.
+    cax = getattr(artist, 'ax', artist)
+    if parent_ax is not None:
+        bg = getattr(parent_ax, '_swath_bg_axes', None)
+        if bg is not None:
+            try:
+                bg.remove()
+            except Exception:
+                pass
+            parent_ax._swath_bg_axes = None
     try:
-        loc = 1
-        try:
-            # Prefer the colorbar's own axes locator location when available
-            locator = cax.get_axes_locator()
-            loc = getattr(locator, 'loc', 1) or 1
-        except Exception:
-            pass
-
-        bg = getattr(artist, '_swath_bg_axes', None)
-        if bg is None:
-            # Slightly wider/taller than the color strip inset (0.20 x 30%) for ticks + label;
-            # keep height close to 30% so the mask does not hang far below the colorbar.
-            bg = inset_axes(parent_ax, width=0.90, height='32%', loc=loc)
-            bg.set_xticks([])
-            bg.set_yticks([])
-            for spine in bg.spines.values():
-                spine.set_visible(False)
-            bg.set_navigate(False)
-            artist._swath_bg_axes = bg
-
-        bg.patch.set_facecolor('white')
-        bg.patch.set_alpha(float(alpha))
-        bg.patch.set_visible(True)
-        bg.patch.set_edgecolor('none')
-        try:
-            bg.set_zorder(max(parent_ax.get_zorder(), 1) + 1)
-            cax.set_zorder(bg.get_zorder() + 1)
-        except Exception:
-            pass
+        cax.patch.set_facecolor('white')
+        cax.patch.set_alpha(float(alpha))
+        cax.patch.set_visible(True)
+        cax.patch.set_edgecolor('none')
+        cax.set_facecolor((1.0, 1.0, 1.0, float(alpha)))
     except Exception:
         pass
 
@@ -3761,11 +4077,26 @@ def add_legend(self):
 
     # Debug prints removed
 
+    skip_gsf_mode = plotted_coverage_is_gsf_only(self)
+    skip_speed = not should_show_speed_tab(self)
+    skip_axes = set()
+    if skip_gsf_mode:
+        skip_axes.update((
+            getattr(self, 'pingmode_ax', None),
+            getattr(self, 'pulseform_ax', None),
+            getattr(self, 'frequency_ax', None),
+        ))
+    if skip_speed:
+        skip_axes.add(getattr(self, 'speed_ax', None))
+    skip_axes.discard(None)
+
     if self.colorbar_chk.isChecked():
         # Handle each plot type separately based on the axis
         for subplot, params in self.cbar_dict.items():
             if params['ax'] == self.data_rate_ax2:
                 continue  # ping interval legend handled by add_data_rate_ping_interval_legend
+            if params['ax'] in skip_axes:
+                continue
             if params['cax']:
                 _safe_remove_cbar_dict_artist(params['cax'])
                 params['cax'] = None
@@ -3787,7 +4118,7 @@ def add_legend(self):
                         clim1 += 0.5 if clim1 != 0 else 0.5
                     tickvalues = np.linspace(clim0, clim1, 11).tolist()
                     ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
-                    cbaxes = inset_axes(params['ax'], width=0.20, height="30%", loc=params['loc'])
+                    cbaxes = _cbar_inset_ax(params['ax'], loc=params['loc'])
                     cbar = colorbar.ColorbarBase(cbaxes, cmap=self.cmap, orientation='vertical',
                                                 norm=colors.Normalize(clim0, clim1),
                                                 ticks=tickvalues, ticklocation=params['tickloc'])
@@ -3817,7 +4148,7 @@ def add_legend(self):
                     backscatter_clim[1] += 0.5 if backscatter_clim[1] != 0 else 0.5
                 tickvalues = np.linspace(backscatter_clim[0], backscatter_clim[1], 11).tolist()
                 ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
-                cbaxes = inset_axes(params['ax'], width=0.20, height="30%", loc=params['loc'])
+                cbaxes = _cbar_inset_ax(params['ax'], loc=params['loc'])
                 cbar = colorbar.ColorbarBase(cbaxes, cmap='rainbow', orientation='vertical', norm=colors.Normalize(backscatter_clim[0], backscatter_clim[1]), ticks=tickvalues, ticklocation=params['tickloc'])
                 
                 cbar.ax.tick_params(labelsize=self.cbar_font_size)
@@ -3878,7 +4209,7 @@ def add_legend(self):
                     speed_clim = [speed_clim[0] - 0.5, speed_clim[1] + 0.5]
                 tickvalues = np.linspace(speed_clim[0], speed_clim[1], 11).tolist()
                 ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
-                cbaxes = inset_axes(params['ax'], width=0.20, height="30%", loc=params['loc'])
+                cbaxes = _cbar_inset_ax(params['ax'], loc=params['loc'])
                 cbar = colorbar.ColorbarBase(
                     cbaxes, cmap='rainbow', orientation='vertical',
                     norm=colors.Normalize(speed_clim[0], speed_clim[1]),
@@ -3903,6 +4234,8 @@ def add_legend(self):
         for subplot, params in self.cbar_dict.items():
             if params['ax'] == self.data_rate_ax2:
                 continue  # ping interval legend handled by add_data_rate_ping_interval_legend
+            if params['ax'] in skip_axes:
+                continue
             if params['cax']:
                 _safe_remove_cbar_dict_artist(params['cax'])
                 params['cax'] = None
@@ -4417,6 +4750,8 @@ def _collect_analysis_settings(self):
         },
         'process_settings': {
             'save_index_file': save_index_file_enabled(self),
+            'use_custom_index_dir': bool(getattr(self, 'index_dir_chk', None) and self.index_dir_chk.isChecked()),
+            'index_dir': kmall_index_dir(self) or (getattr(self, 'index_dir', '') or ''),
             'extract_timing': bool(getattr(self, 'extract_timing_chk', None) and self.extract_timing_chk.isChecked())
         }
     }
@@ -4533,6 +4868,11 @@ def save_settings_info(self, save_dir, save_name):
             f.write("\nPROCESS SETTINGS:\n")
             f.write("-" * 19 + "\n")
             f.write(f"Save Index: {save_index_file_enabled(self)}\n")
+            index_dir = kmall_index_dir(self)
+            if index_dir:
+                f.write(f"Index Directory: {index_dir}\n")
+            elif hasattr(self, 'index_dir_chk'):
+                f.write("Index Directory: next to KMALL sources\n")
             if hasattr(self, 'extract_timing_chk'):
                 f.write(f"Extract Timing: {self.extract_timing_chk.isChecked()}\n")
             
@@ -4562,6 +4902,18 @@ def _apply_analysis_settings(self, payload):
 
     if hasattr(self, 'save_index_chk') and process_settings.get('save_index_file') is not None:
         self.save_index_chk.setChecked(bool(process_settings.get('save_index_file')))
+    if process_settings.get('index_dir') is not None:
+        self.index_dir = str(process_settings.get('index_dir') or '')
+        if hasattr(self, 'index_dir_tb'):
+            self.index_dir_tb.setText(self.index_dir)
+    if hasattr(self, 'index_dir_chk') and process_settings.get('use_custom_index_dir') is not None:
+        self.index_dir_chk.blockSignals(True)
+        self.index_dir_chk.setChecked(bool(process_settings.get('use_custom_index_dir')))
+        self.index_dir_chk.blockSignals(False)
+        if hasattr(self, '_set_index_dir_controls_enabled'):
+            self._set_index_dir_controls_enabled(self.index_dir_chk.isChecked())
+        if hasattr(self, '_save_index_dir_prefs'):
+            self._save_index_dir_prefs()
     if hasattr(self, 'extract_timing_chk') and process_settings.get('extract_timing') is not None:
         self.extract_timing_chk.setChecked(bool(process_settings.get('extract_timing')))
         update_timing_tab_visibility(self)
@@ -5706,7 +6058,7 @@ def add_data_rate_ping_interval_legend(self):
         clim1 += 0.5 if clim1 != 0 else 0.5
     tickvalues = np.linspace(clim0, clim1, 11).tolist()
     ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
-    cbaxes = inset_axes(ax, width=0.20, height='30%', loc=loc)
+    cbaxes = _cbar_inset_ax(ax, loc=loc)
     cbar = colorbar.ColorbarBase(cbaxes, cmap=style['cmap'], orientation='vertical',
                                  norm=colors.Normalize(clim0, clim1),
                                  ticks=tickvalues, ticklocation=params.get('tickloc', 'left'))
@@ -5820,22 +6172,23 @@ def plot_data_rate(self, det, is_archive=False, det_name='detection dictionary',
         fsize_wc_series = [np.nan] * sample_count
     det['fsize_wc'] = fsize_wc_series
 
-    # get scale factor for water column file sizes
+    # Scale per-ping swath bytes by the companion water-column / swath file-size ratio.
     wcd_fac = np.divide(np.asarray(det['fsize_wc']), np.asarray(det['fsize']))  #[0:idx_split]
-    # If WC ratio is constant/invalid, treat WC scaling as unavailable to avoid
-    # artificially lifting the "total" data-rate curve.
     try:
         wcd_fac_arr = np.asarray(wcd_fac, dtype=float)
-        finite_mask = np.isfinite(wcd_fac_arr)
+        finite_mask = np.isfinite(wcd_fac_arr) & (wcd_fac_arr > 0)
         if np.any(finite_mask):
             finite_vals = wcd_fac_arr[finite_mask]
-            if (len(finite_vals) < 5) or np.isclose(np.nanstd(finite_vals), 0.0, atol=1e-6):
-                wcd_fac = np.zeros_like(wcd_fac_arr)
-                update_log(self, f'Info: WC scaling unavailable for {det_name}; using swath-only data rate')
-            else:
-                wcd_fac = wcd_fac_arr
+            median_ratio = float(np.nanmedian(finite_vals))
+            wcd_fac = np.where(finite_mask, wcd_fac_arr, 0.0)
+            update_log(
+                self,
+                f'WC scaling for {det_name}: median WC/swath file-size ratio={median_ratio:.2f} '
+                f'({int(np.sum(finite_mask))} pings)'
+            )
         else:
-            wcd_fac = np.zeros_like(wcd_fac_arr)
+            wcd_fac = np.zeros_like(wcd_fac_arr, dtype=float)
+            update_log(self, f'No water-column file sizes found for {det_name}; plotting swath-only data rate')
     except Exception:
         pass
     # print('got wcd_dr_scale with len =', len(wcd_fac), ' = ', wcd_fac)
@@ -6000,21 +6353,24 @@ def plot_data_rate(self, det, is_archive=False, det_name='detection dictionary',
 
     idx_swath_2 = np.append(False, np.less(ratio, 0.1)).astype(int)
 
-    # Additional PKL-oriented swath-2 detection:
-    # mark the second entry in adjacent duplicate byte pairs (a,a) as swath-2.
-    try:
-        bytes_for_swath_detect = np.asarray(bytes_sorted, dtype=float)
-        dup_swath2 = np.zeros(len(bytes_for_swath_detect), dtype=int)
-        for i in range(1, len(bytes_for_swath_detect)):
-            b_prev = bytes_for_swath_detect[i - 1]
-            b_curr = bytes_for_swath_detect[i]
-            if np.isfinite(b_prev) and np.isfinite(b_curr) and b_prev > 0 and b_curr > 0:
-                if np.isclose(b_prev, b_curr, rtol=0.01, atol=1.0):
-                    dup_swath2[i] = 1
-        # Merge with time-ratio detector so either signal can classify swath-2.
-        idx_swath_2 = np.maximum(idx_swath_2, dup_swath2)
-    except Exception:
-        pass
+    # PKL streams can duplicate the ping-cycle byte delta onto both swaths.
+    # Do not use similar consecutive sizes on raw .all/.kmall lines; coverage
+    # pings often have nearly identical sizes without being dual-swath pairs.
+    sample_names = [n for n in fnames_sorted[:50] if n]
+    apply_pair_dup = bool(sample_names) and all(str(n).lower().endswith('.pkl') for n in sample_names)
+    if apply_pair_dup:
+        try:
+            bytes_for_swath_detect = np.asarray(bytes_sorted, dtype=float)
+            dup_swath2 = np.zeros(len(bytes_for_swath_detect), dtype=int)
+            for i in range(1, len(bytes_for_swath_detect)):
+                b_prev = bytes_for_swath_detect[i - 1]
+                b_curr = bytes_for_swath_detect[i]
+                if np.isfinite(b_prev) and np.isfinite(b_curr) and b_prev > 0 and b_curr > 0:
+                    if np.isclose(b_prev, b_curr, rtol=0.01, atol=1.0):
+                        dup_swath2[i] = 1
+            idx_swath_2 = np.maximum(idx_swath_2, dup_swath2)
+        except Exception:
+            pass
 
     idx_swath_1 = np.logical_not(idx_swath_2).astype(int)
     # print('idx_swath_1 =', idx_swath_1)
@@ -6045,7 +6401,7 @@ def plot_data_rate(self, det, is_archive=False, det_name='detection dictionary',
     except Exception:
         dup_ratio = 0.0
 
-    suppress_swath2_bytes = dup_ratio >= 0.5
+    suppress_swath2_bytes = apply_pair_dup and dup_ratio >= 0.5
     if suppress_swath2_bytes:
         update_log(self, f'Info: suppressing duplicate swath-2 byte deltas for {det_name} (pair-dup ratio={dup_ratio:.2f})')
         # For strongly duplicated pair streams, collapse to one sample per pair (0,2,4,...).
@@ -6054,7 +6410,8 @@ def plot_data_rate(self, det, is_archive=False, det_name='detection dictionary',
             # Collapse duplicate swath pairs into one ping-cycle series for rate calculations.
             time_sorted = [time_sorted[i] for i in keep_idx]
             z_mean_sorted = [z_mean_sorted[i] for i in keep_idx]
-            c_mean_sorted = [c_mean_sorted[i] for i in keep_idx]
+            if c_mean_sorted is not None:
+                c_mean_sorted = [c_mean_sorted[i] for i in keep_idx]
             fnames_sorted = [fnames_sorted[i] for i in keep_idx]
             wcd_fac_sorted = [wcd_fac_sorted[i] for i in keep_idx]
             bytes_arr = bytes_arr[keep_idx]
@@ -6434,25 +6791,34 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
 
         z_valid = z_arr[valid_idx]
         y_valid = y_abs_arr[valid_idx]
+        n_bins = max(1, int(n_steps))
         if z_valid.size == 0:
             # No valid points; return an all-zero trend
             z_min = float(np.nanmin(z_arr)) if np.any(np.isfinite(z_arr)) else 0.0
             z_max = float(np.nanmax(z_arr)) if np.any(np.isfinite(z_arr)) else 0.0
-            bins = np.linspace(z_min, z_max, n_steps + 1)
-            dz = np.mean(np.diff(bins))
-            z_centers = np.asarray([i + dz / 2 for i in bins[:-1]], dtype=float)
-            # No digitized points because there are no valid points
-            z_valid_dig = np.asarray([], dtype=int)
+            if not np.isfinite(z_min):
+                z_min = 0.0
+            if not np.isfinite(z_max) or z_max <= z_min:
+                z_max = z_min + 1.0
+            bins = np.linspace(z_min, z_max, n_bins + 1)
+            dz = float(bins[1] - bins[0])
+            z_centers = bins[:-1] + dz / 2.0
+            bin_ids = np.asarray([], dtype=int)
             y_valid = np.asarray([], dtype=float)
         else:
-            bins = np.linspace(float(np.nanmin(z_valid)), float(np.nanmax(z_valid)), n_steps + 1)
-            dz = np.mean(np.diff(bins))
+            z_min = float(np.nanmin(z_valid))
+            z_max = float(np.nanmax(z_valid))
+            if not np.isfinite(z_min):
+                z_min = 0.0
+            if not np.isfinite(z_max) or z_max <= z_min:
+                z_max = z_min + 1.0
+            bins = np.linspace(z_min, z_max, n_bins + 1)
+            dz = float(bins[1] - bins[0])
+            z_centers = bins[:-1] + dz / 2.0
+            # Histogram-style edges: last bin includes z_max (np.digitize misses that edge)
+            bin_ids = np.searchsorted(bins, z_valid, side='right') - 1
+            bin_ids = np.clip(bin_ids, 0, n_bins - 1)
 
-            # Digitize only valid points
-            z_valid_dig = np.digitize(z_valid, bins)
-            z_centers = np.asarray([i + dz / 2 for i in bins[:-1]], dtype=float)
-
-        # print('got z_all_dig =', z_all_dig)
         # Selected method for per-band width
         method = 'Mean'
         if hasattr(self, 'trend_method_cbox'):
@@ -6465,14 +6831,11 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
         min_points = 10
         if hasattr(self, 'trend_min_points_tb'):
             try:
-                # QLineEdit can provide '', so guard parse
                 txt = str(self.trend_min_points_tb.text()).strip()
                 min_points = int(float(txt)) if txt else 10
             except Exception:
                 min_points = 10
         min_points = max(1, int(min_points))
-
-        n_bins = len(bins) - 1
 
         # Compute mean/std only for bins meeting min_points; otherwise width stays 0
         bin_means = np.zeros(n_bins, dtype=float)
@@ -6480,41 +6843,42 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
         bin_counts = np.zeros(n_bins, dtype=int)
 
         for bi in range(n_bins):
-            bin_id = bi + 1  # digitize bins start at 1
-            mask = (z_valid_dig == bin_id)
-            c = int(np.sum(mask))
+            mask = (bin_ids == bi)
+            c = int(np.count_nonzero(mask))
             bin_counts[bi] = c
             if c >= min_points:
                 vals = y_valid[mask]
-                m = float(np.mean(vals)) if len(vals) else 0.0
-                sd = float(np.std(vals)) if len(vals) else 0.0
+                m = float(np.mean(vals)) if vals.size else 0.0
+                sd = float(np.std(vals)) if vals.size else 0.0
                 bin_means[bi] = m if np.isfinite(m) else 0.0
                 bin_stds[bi] = sd if np.isfinite(sd) else 0.0
 
         if method == 'Mean':
-            trend_bin_means = bin_means.tolist()
+            trend_bin_means = bin_means.copy()
         elif method in ('Mean + StdDev', 'Mean+σ'):
-            trend_bin_means = (bin_means + bin_stds).tolist()
+            trend_bin_means = bin_means + bin_stds
         elif method in ('Mean + (2 * StdDev)', 'Mean+2σ'):
-            trend_bin_means = (bin_means + 2.0 * bin_stds).tolist()
+            trend_bin_means = bin_means + 2.0 * bin_stds
         elif method == 'Spline':
             # Fit spline only using bins with enough points; anchor at (0,0)
-            base_means = bin_means
-            keep = (bin_counts >= min_points) & np.isfinite(z_centers) & np.isfinite(base_means) & (base_means > 0)
+            keep = (bin_counts >= min_points) & np.isfinite(z_centers) & np.isfinite(bin_means) & (bin_means > 0)
             if np.sum(keep) >= 4:
                 z_fit = np.concatenate(([0.0], z_centers[keep]))
-                w_fit = np.concatenate(([0.0], base_means[keep]))
+                w_fit = np.concatenate(([0.0], bin_means[keep]))
                 wts = np.concatenate(([50.0], np.ones(int(np.sum(keep)), dtype=float)))
                 s_val = float(max(1e-6, len(w_fit) * np.nanvar(w_fit) * 0.25))
                 spl = UnivariateSpline(z_fit, w_fit, w=wts, k=3, s=s_val)
-                w_spline = spl(z_centers).astype(float)
-                # Any bin not meeting min_points should remain 0
-                w_spline[bin_counts < min_points] = 0.0
-                trend_bin_means = np.maximum(0.0, w_spline).tolist()
+                trend_bin_means = spl(z_centers).astype(float)
             else:
-                trend_bin_means = bin_means.tolist()
+                trend_bin_means = bin_means.copy()
         else:
-            trend_bin_means = bin_means.tolist()
+            trend_bin_means = bin_means.copy()
+
+        # Enforce min_points after every method so spline/sigma cannot fill sparse bins
+        trend_bin_means = np.asarray(trend_bin_means, dtype=float)
+        trend_bin_means[bin_counts < min_points] = 0.0
+        trend_bin_means = np.maximum(0.0, trend_bin_means)
+        trend_bin_means = trend_bin_means.tolist()
 
         # bin centers used for plotting
         trend_bin_centers = z_centers.tolist()
@@ -6552,7 +6916,6 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
                     if hasattr(self, 'trend_method_cbox') and str(self.trend_method_cbox.currentText()) == 'Spline':
                         zc = np.asarray(trend_bin_centers, dtype=float)
                         wc = np.asarray(trend_bin_means, dtype=float)
-                        # Only fit/draw using bins that met the minimum-point requirement
                         keep = (bin_counts >= min_points) & np.isfinite(zc) & np.isfinite(wc) & (wc > 0)
                         if np.sum(keep) >= 4:
                             z_fit = np.concatenate(([0.0], zc[keep]))
@@ -6562,6 +6925,8 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
                             spl = UnivariateSpline(z_fit, w_fit, w=wts, k=3, s=s_val)
                             z_line = np.linspace(0.0, float(np.nanmax(zc[keep])), 200)
                             w_line = np.maximum(0.0, spl(z_line))
+                            line_bin = np.clip(np.searchsorted(bins, z_line, side='right') - 1, 0, n_bins - 1)
+                            w_line[bin_counts[line_bin] < min_points] = 0.0
                             line1, = self.swath_ax.plot(w_line, z_line, color=c_trend, linewidth=1.0)
                             line2, = self.swath_ax.plot(-w_line, z_line, color=c_trend, linewidth=1.0)
                             self.trend_artists.extend([line1, line2])
@@ -6575,12 +6940,12 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
         if is_archive:
             self.trend_bin_centers_arc = trend_bin_centers
             self.trend_bin_means_arc = trend_bin_means
-            self.trend_bin_counts_arc = bin_counts.tolist() if 'bin_counts' in locals() else [0] * len(trend_bin_centers)
+            self.trend_bin_counts_arc = [int(c) for c in bin_counts]
 
         else:
             self.trend_bin_centers = trend_bin_centers
             self.trend_bin_means = trend_bin_means
-            self.trend_bin_counts = bin_counts.tolist() if 'bin_counts' in locals() else [0] * len(trend_bin_centers)
+            self.trend_bin_counts = [int(c) for c in bin_counts]
 
         # Update Trend tab table, if present
         try:
@@ -6589,8 +6954,10 @@ def calc_coverage_trend(self, z_all, y_all, is_archive):
         except Exception:
             pass
 
-    except RuntimeError:
-        print('error calculating or plotting Gap Filler coverage')
+    except Exception as e:
+        print('error calculating or plotting Gap Filler coverage:', e)
+        import traceback
+        traceback.print_exc()
 
 def export_gap_filler_trend(self):
     # export coverage trend for Gap Filler
@@ -6636,8 +7003,15 @@ def update_trend_table_from_arrays(self, is_archive=False):
         counts = getattr(self, 'trend_bin_counts_arc', None)
     else:
         counts = getattr(self, 'trend_bin_counts', None)
-    if not counts or len(counts) != len(z):
+    if counts is None:
         counts = [0] * len(z)
+    else:
+        try:
+            counts = [int(c) for c in counts]
+        except (TypeError, ValueError):
+            counts = [0] * len(z)
+        if len(counts) != len(z):
+            counts = [0] * len(z)
     table = self.trend_table
     table.blockSignals(True)
     table.setRowCount(len(z))
@@ -7081,7 +7455,6 @@ def refresh_param_table(self, param_rows=None, clear=True):
             self.param_table.setItem(row, col, item)
 
     self.param_table.resizeColumnsToContents()
-    QtWidgets.QApplication.processEvents()
 
 
 def write_param_table_csv(self, filepath):
@@ -7113,7 +7486,6 @@ def update_param_log_header(self, entry, font_color='black', clear_table=False):
     """Clear the parameter table when starting a new search (legacy no-op for header text)."""
     if clear_table and hasattr(self, 'param_table'):
         self.param_table.setRowCount(0)
-        QtWidgets.QApplication.processEvents()
 
 
 def update_param_log(self, entry, font_color='black'):
@@ -7203,9 +7575,18 @@ def format_param_str(self, param_dict=[], i=0):  # format fields of params dict 
         i = 0
 
     time_str = param_dict['datetime'][i].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]  # time string truncated to ms
-    param_list = [str(param_dict[k][i].split('Swath')[0].strip()) for k in ['ping_mode', 'pulse_form', 'swath_mode']]
-    lim_deg_str = '/'.join([str(float(param_dict[k][i])) for k in ['max_port_deg', 'max_stbd_deg']])
-    lim_m_str = '/'.join([str(float(param_dict[k][i])) for k in ['max_port_m', 'max_stbd_m']])
+    param_list = [str(param_dict[k][i]).split('Swath')[0].strip() for k in ['ping_mode', 'pulse_form', 'swath_mode']]
+    def _lim_pair(keys):
+        parts = []
+        for k in keys:
+            v = param_dict[k][i]
+            try:
+                parts.append(str(float(v)))
+            except (TypeError, ValueError):
+                parts.append(str(v))
+        return '/'.join(parts)
+    lim_deg_str = _lim_pair(['max_port_deg', 'max_stbd_deg'])
+    lim_m_str = _lim_pair(['max_port_m', 'max_stbd_m'])
     freq_str = str(param_dict['frequency'][i])
     wl_z_m_str = str(param_dict['wl_z_m'][i])
     tx_xyz_m_str = '[' + ','.join([str(param_dict[k][i]) for k in
@@ -7660,7 +8041,7 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
 
     # set color maps for backscatter
     if cmode == 'backscatter':
-        c_all = [int(bs*10)/10 for bs in bs_all]  # BS stored in dB; convert to 0.1 precision
+        c_all = _bs_color_values(bs_all)
         print('cmode is backscatter, len c_all=', len(c_all))
         backscatter_clim = [-50, -10]
     else:  # solid_color
@@ -7687,26 +8068,7 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
         print('AFTER APPLYING IDX: len y_all, z_all, angle_all, bs_all, c_all=',
               len(y_all), len(z_all), len(angle_all), len(bs_all), len(c_all))
 
-    # get post-filtering number of points to plot and allowable maximum from default or user input (if selected)
-    self.n_points = len(y_all)
-    self.n_points_max = self.n_points_max_default
-
-    if self.pt_count_gb.isChecked() and self.max_count_tb.text():  # override default only if explicitly set by user
-        self.n_points_max = float(self.max_count_tb.text())
-
-    # default dec fac to meet n_points_max, regardless of whether user has checked box for plot point limits
-    if self.n_points_max == 0:
-        update_log(self, 'Max plotting sounding count set equal to zero')
-        self.dec_fac_default = np.inf
-    else:
-        self.dec_fac_default = float(self.n_points / self.n_points_max)
-
-    if self.dec_fac_default > 1 and not self.pt_count_gb.isChecked():  # warn user if large count may slow down plot
-        update_log(self, 'Large filtered sounding count (' + str(self.n_points) + ') may slow down plotting')
-
-    # get user dec fac as product of whether check box is checked (default 1)
-    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
     if self.dec_fac > 1:
@@ -7734,23 +8096,10 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
             self.h_backscatter = self.backscatter_ax.scatter(y_all, z_all, s=self.pt_size, c=solid_color_array,
                                                              marker='o', alpha=self.pt_alpha, linewidths=0)
 
-        # save filtered coverage data for processing to export trend for Gap Filler
-        if is_archive:
-            self.y_all_arc = y_all
-            self.z_all_arc = z_all
-        if not is_archive:
-            self.y_all = y_all
-            self.z_all = z_all
-
-        if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-            print('calling calc_coverage_trend from plot_backscatter')
-            calc_coverage_trend(self, z_all, y_all, is_archive)
-
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.backscatter_ax, is_archive)
         add_spec_lines_to_plot(self, self.backscatter_ax)
         add_grid_lines(self)
-        add_legend(self)
 
     return len(z_all)
 
@@ -7976,23 +8325,10 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
             self.h_pingmode = self.pingmode_ax.scatter(y_all, z_all, s=self.pt_size, c=solid_color_array,
                                                        marker='o', alpha=self.pt_alpha, linewidths=0)
 
-    # save filtered coverage data for processing to export trend for Gap Filler
-    if is_archive:
-        self.y_all_arc = y_all
-        self.z_all_arc = z_all
-    if not is_archive:
-        self.y_all = y_all
-        self.z_all = z_all
-
-    if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-        print('calling calc_coverage_trend from plot_pingmode')
-        calc_coverage_trend(self, z_all, y_all, is_archive)
-
     # Add overlays and helpers like the depth plot
     add_plot_features(self, self.pingmode_ax, is_archive)
     add_spec_lines_to_plot(self, self.pingmode_ax)
     add_grid_lines(self)
-    add_legend(self)
 
     return len(z_all) 
 
@@ -8179,26 +8515,7 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
         print('AFTER APPLYING IDX: len y_all, z_all, angle_all, bs_all, c_all=',
               len(y_all), len(z_all), len(angle_all), len(bs_all), len(c_all))
 
-    # get post-filtering number of points to plot and allowable maximum from default or user input (if selected)
-    self.n_points = len(y_all)
-    self.n_points_max = self.n_points_max_default
-
-    if self.pt_count_gb.isChecked() and self.max_count_tb.text():  # override default only if explicitly set by user
-        self.n_points_max = float(self.max_count_tb.text())
-
-    # default dec fac to meet n_points_max, regardless of whether user has checked box for plot point limits
-    if self.n_points_max == 0:
-        update_log(self, 'Max plotting sounding count set equal to zero')
-        self.dec_fac_default = np.inf
-    else:
-        self.dec_fac_default = float(self.n_points / self.n_points_max)
-
-    if self.dec_fac_default > 1 and not self.pt_count_gb.isChecked():  # warn user if large count may slow down plot
-        update_log(self, 'Large filtered sounding count (' + str(self.n_points) + ') may slow down plotting')
-
-    # get user dec fac as product of whether check box is checked (default 1)
-    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
     if self.dec_fac > 1:
@@ -8236,23 +8553,10 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
             self.h_pulseform = self.pulseform_ax.scatter(y_all, z_all, s=self.pt_size, c=solid_color_array,
                                                          marker='o', alpha=self.pt_alpha, linewidths=0)
 
-        # save filtered coverage data for processing to export trend for Gap Filler
-        if is_archive:
-            self.y_all_arc = y_all
-            self.z_all_arc = z_all
-        if not is_archive:
-            self.y_all = y_all
-            self.z_all = z_all
-
-        if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-            print('calling calc_coverage_trend from plot_pulseform')
-            calc_coverage_trend(self, z_all, y_all, is_archive)
-
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.pulseform_ax, is_archive)
         add_spec_lines_to_plot(self, self.pulseform_ax)
         add_grid_lines(self)
-        add_legend(self)
 
     return len(z_all)
 
@@ -8489,26 +8793,7 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
         print('AFTER APPLYING IDX: len y_all, z_all, angle_all, bs_all, c_all=',
               len(y_all), len(z_all), len(angle_all), len(bs_all), len(c_all))
 
-    # get post-filtering number of points to plot and allowable maximum from default or user input (if selected)
-    self.n_points = len(y_all)
-    self.n_points_max = self.n_points_max_default
-
-    if self.pt_count_gb.isChecked() and self.max_count_tb.text():  # override default only if explicitly set by user
-        self.n_points_max = float(self.max_count_tb.text())
-
-    # default dec fac to meet n_points_max, regardless of whether user has checked box for plot point limits
-    if self.n_points_max == 0:
-        update_log(self, 'Max plotting sounding count set equal to zero')
-        self.dec_fac_default = np.inf
-    else:
-        self.dec_fac_default = float(self.n_points / self.n_points_max)
-
-    if self.dec_fac_default > 1 and not self.pt_count_gb.isChecked():  # warn user if large count may slow down plot
-        update_log(self, 'Large filtered sounding count (' + str(self.n_points) + ') may slow down plotting')
-
-    # get user dec fac as product of whether check box is checked (default 1)
-    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
     if self.dec_fac > 1:
@@ -8536,23 +8821,10 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
             self.h_swathmode = self.swathmode_ax.scatter(y_all, z_all, s=self.pt_size, c=solid_color_array,
                                                          marker='o', alpha=self.pt_alpha, linewidths=0)
 
-        # save filtered coverage data for processing to export trend for Gap Filler
-        if is_archive:
-            self.y_all_arc = y_all
-            self.z_all_arc = z_all
-        if not is_archive:
-            self.y_all = y_all
-            self.z_all = z_all
-
-        if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-            print('calling calc_coverage_trend from plot_swathmode')
-            calc_coverage_trend(self, z_all, y_all, is_archive)
-
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.swathmode_ax, is_archive)
         add_spec_lines_to_plot(self, self.swathmode_ax)
         add_grid_lines(self)
-        add_legend(self)
 
     return len(z_all)
 
@@ -8714,26 +8986,7 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
         self.x_max = max(self.x_max, max(abs(y) for y in y_all))
         self.z_max = max(self.z_max, max(z_all))
 
-    # get post-filtering number of points to plot and allowable maximum from default or user input (if selected)
-    self.n_points = len(y_all)
-    self.n_points_max = self.n_points_max_default
-
-    if self.pt_count_gb.isChecked() and self.max_count_tb.text():  # override default only if explicitly set by user
-        self.n_points_max = float(self.max_count_tb.text())
-
-    # default dec fac to meet n_points_max, regardless of whether user has checked box for plot point limits
-    if self.n_points_max == 0:
-        update_log(self, 'Max plotting sounding count set equal to zero')
-        self.dec_fac_default = np.inf
-    else:
-        self.dec_fac_default = float(self.n_points / self.n_points_max)
-
-    if self.dec_fac_default > 1 and not self.pt_count_gb.isChecked():  # warn user if large count may slow down plot
-        update_log(self, 'Large filtered sounding count (' + str(self.n_points) + ') may slow down plotting')
-
-    # get user dec fac as product of whether check box is checked (default 1)
-    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
     if self.dec_fac > 1:
@@ -8758,23 +9011,10 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
             self.h_frequency = self.frequency_ax.scatter(y_all, z_all, s=self.pt_size, c=c_all,
                                                          marker='o', alpha=self.pt_alpha, linewidths=0)
 
-        # save filtered coverage data for processing to export trend for Gap Filler
-        if is_archive:
-            self.y_all_arc = y_all
-            self.z_all_arc = z_all
-        if not is_archive:
-            self.y_all = y_all
-            self.z_all = z_all
-
-        if hasattr(self, 'show_coverage_trend_chk') and self.show_coverage_trend_chk.isChecked():
-            print('calling calc_coverage_trend from plot_frequency')
-            calc_coverage_trend(self, z_all, y_all, is_archive)
-        
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.frequency_ax, is_archive)
         add_spec_lines_to_plot(self, self.frequency_ax)
         add_grid_lines(self)
-        add_legend(self)
 
     return len(z_all)
 
@@ -8877,16 +9117,7 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
         self.x_max = max(self.x_max, max(abs(y) for y in y_all))
         self.z_max = max(self.z_max, max(z_all))
 
-    self.n_points = len(y_all)
-    self.n_points_max = self.n_points_max_default
-    if self.pt_count_gb.isChecked() and self.max_count_tb.text():
-        self.n_points_max = float(self.max_count_tb.text())
-    if self.n_points_max == 0:
-        self.dec_fac_default = np.inf
-    else:
-        self.dec_fac_default = float(self.n_points / self.n_points_max) if self.n_points_max else 1.0
-    self.dec_fac_user = max(self.pt_count_gb.isChecked() * float(self.dec_fac_tb.text()), 1)
-    self.dec_fac = max(self.dec_fac_default, self.dec_fac_user)
+    apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
     if self.dec_fac > 1:
         step = int(self.dec_fac)
         y_all = y_all[::step]
@@ -8936,7 +9167,6 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
     add_plot_features(self, self.speed_ax, is_archive)
     add_spec_lines_to_plot(self, self.speed_ax)
     add_grid_lines(self)
-    add_legend(self)
     return len(z_all)
 
 
@@ -9012,8 +9242,14 @@ def convert_files_to_pickle(self):
             if os.path.exists(pickle_filename):
                 source_mtime = os.path.getmtime(source_file)
                 pickle_mtime = os.path.getmtime(pickle_filename)
-                
-                if pickle_mtime > source_mtime:
+                reuse_pickle = pickle_mtime > source_mtime
+                if reuse_pickle and source_file.lower().endswith('.kmall'):
+                    try:
+                        loaded, _status = load_pickle_file(self, pickle_filename)
+                        reuse_pickle = _kmall_parsed_xyz_has_detection_method(loaded)
+                    except Exception:
+                        reuse_pickle = False
+                if reuse_pickle:
                     skipped_count += 1
                     if hasattr(self, 'log_info'):
                         self.log_info(f"Skipped {os.path.basename(source_file)} (pickle file is newer)")
@@ -9035,7 +9271,8 @@ def convert_files_to_pickle(self):
                         data = readKMALLswath(self, source_file, print_updates=False, 
                                              include_skm=False, parse_params_only=False,
                                              read_mode='plot',
-                                             save_index_file=False)
+                                             save_index_file=False,
+                                             index_dir=kmall_index_dir(self))
                         kmall_end_time = process_time()
                         kmall_processing_time = kmall_end_time - kmall_start_time
                         
@@ -9174,7 +9411,9 @@ def convert_files_to_pickle(self):
                             'deltaLatitude_deg': xyz_entry.get('deltaLatitude_deg', []),
                             'deltaLongitude_deg': xyz_entry.get('deltaLongitude_deg', []),
                             'detectionType': xyz_entry.get('detectionType', []),
+                            'detectionMethod': xyz_entry.get('detectionMethod', []),
                             'reflectivity1_dB': xyz_entry.get('reflectivity1_dB', []),
+                            'reflectivity2_dB': xyz_entry.get('reflectivity2_dB', []),
                             'beamAngleReRx_deg': xyz_entry.get('beamAngleReRx_deg', []),
                             'PING_MODE': xyz_entry.get('PING_MODE', 0),
                             'PULSE_FORM': xyz_entry.get('PULSE_FORM', 0),

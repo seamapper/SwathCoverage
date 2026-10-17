@@ -8,6 +8,7 @@ import sys
 import os
 import pickle
 import datetime
+import hashlib
 import importlib.util
 # Import kmall from the same directory
 from .kmall import kmall, _KMALL_MIN_DGRAM_SIZE
@@ -33,20 +34,90 @@ _KMALL_SOUNDING_FORMAT = "1H8B1H6f2H18f4H"
 _KMALL_SOUNDING_STRUCT = struct.Struct(_KMALL_SOUNDING_FORMAT)
 _KMALL_SOUNDING_SIZE = _KMALL_SOUNDING_STRUCT.size
 _KMALL_SOUNDING_DET_TYPE_OFFSET = 3
+_KMALL_SOUNDING_DET_METHOD_OFFSET = 4
 
 
-def kmall_index_cache_path(filename):
-	return filename + '.swathcov.idx'
+def kmall_sounding_valid_mask(det_types, det_methods=None):
+	"""True for normal KMALL detections with an amplitude or phase pick.
+
+	detectionType: 0=normal, 1=extra, 2=rejected
+	detectionMethod: 0=no valid detection, 1=amplitude, 2=phase
+
+	If det_methods is missing or the wrong length, only detectionType is applied
+	(legacy PKLs that did not store the method field).
+	"""
+	det_types = np.asarray(det_types)
+	if det_types.size == 0:
+		return np.zeros(0, dtype=bool)
+	valid = det_types == 0
+	if det_methods is None:
+		return valid
+	methods = np.asarray(det_methods)
+	if methods.size != det_types.size:
+		return valid
+	return np.logical_and(valid, methods > 0)
 
 
-def remove_kmall_index_cache(filename):
-	"""Remove KMALL index sidecar file if it exists."""
-	try:
-		cache_path = kmall_index_cache_path(filename)
-		if os.path.exists(cache_path):
-			os.remove(cache_path)
-	except OSError:
-		pass
+def outermost_valid_indices(valid):
+	"""Port and stbd indices of outermost True values, or (None, None) if none."""
+	valid = np.asarray(valid, dtype=bool)
+	if valid.size == 0:
+		return None, None
+	idx = np.flatnonzero(valid)
+	if idx.size == 0:
+		return None, None
+	return int(idx[0]), int(idx[-1])
+
+
+_KMALL_INDEX_SUFFIX = '.swathcov.idx'
+
+
+def _normalized_index_dir(index_dir):
+	if not index_dir:
+		return None
+	index_dir = os.path.expanduser(str(index_dir)).strip()
+	return index_dir or None
+
+
+def kmall_index_sidecar_path(filename):
+	"""Index path next to the KMALL source (legacy sidecar)."""
+	return filename + _KMALL_INDEX_SUFFIX
+
+
+def kmall_index_alt_path(filename, index_dir):
+	"""Index path in a custom directory, unique per source path."""
+	abs_path = os.path.normcase(os.path.abspath(filename))
+	path_hash = hashlib.md5(abs_path.encode('utf-8')).hexdigest()[:12]
+	return os.path.join(index_dir, os.path.basename(filename) + '.' + path_hash + _KMALL_INDEX_SUFFIX)
+
+
+def kmall_index_cache_path(filename, index_dir=None):
+	"""Preferred KMALL index path: custom directory if set, otherwise sidecar."""
+	index_dir = _normalized_index_dir(index_dir)
+	if index_dir:
+		return kmall_index_alt_path(filename, index_dir)
+	return kmall_index_sidecar_path(filename)
+
+
+def kmall_index_cache_candidates(filename, index_dir=None):
+	"""Preferred index path first, then sidecar so older files can still be read."""
+	candidates = []
+	preferred = kmall_index_cache_path(filename, index_dir=index_dir)
+	candidates.append(preferred)
+	sidecar = kmall_index_sidecar_path(filename)
+	if os.path.normcase(os.path.abspath(sidecar)) != os.path.normcase(os.path.abspath(preferred)):
+		candidates.append(sidecar)
+	return candidates
+
+
+def remove_kmall_index_cache(filename, index_dir=None):
+	"""Remove KMALL index files (custom directory and/or sidecar) if they exist."""
+	for cache_path in kmall_index_cache_candidates(filename, index_dir=index_dir):
+		try:
+			if os.path.exists(cache_path):
+				os.remove(cache_path)
+		except OSError:
+			pass
 
 
 def readALLswath(self, filename, print_updates=False, parse_outermost_only=False, parse_params_only=False):
@@ -265,11 +336,15 @@ def interpretMode(self, data, print_updates):
 	# EM2040 frequencies for SIS 4 stored in ping mode; EM2040 frequencies for SIS 5 are stored in runtime parameter
 	# text and are updated in sortDetectionsAccuracy if available; NA is used as a placeholder here
 
+	# SIS 5 high-frequency models (2040/2042/2045) store operating frequency in runtime text;
+	# interpretMode uses NA as a placeholder and sortDetectionsCoverage updates it later.
 	freq_dict = {'122': '12 kHz', '124': '12 kHz',
 				 '302': '30 kHz', '304': '30 kHz',
 				 '710': '70-100 kHz', '712': '40-100 kHz',
 				 '2040': 'NA',
-				 '2042': 'NA'}
+				 '2042': 'NA',
+				 '2045': 'NA',
+				 '850': 'NA'}
 
 	for f in range(len(data)):
 		missing_mode = False
@@ -320,7 +395,7 @@ def interpretMode(self, data, print_updates):
 
 					else:
 						# print('assigning non-EM2040 frequency from model for .all format')
-						data[f]['XYZ'][p]['FREQUENCY'] = freq_dict[str(data[f]['XYZ'][p]['MODEL'])]
+						data[f]['XYZ'][p]['FREQUENCY'] = freq_dict.get(str(data[f]['XYZ'][p]['MODEL']), 'NA')
 
 				elif data[f]['XYZ'][p]['MODEL'] == '2040C':  # special cases for EM2040C
 					data[f]['XYZ'][p]['SWATH_MODE'] = pulse_dict_2040C[bin_temp[-7:-6]]  # swath mode from binary str
@@ -352,13 +427,14 @@ def interpretMode(self, data, print_updates):
 				# print('for ping p=', p, 'depthMode is', data[f]['RTP'][p]['depthMode'])
 				manual_mode = data[f]['RTP'][p]['depthMode'] >= 100  # check if manual selection
 				mode_idx = str(data[f]['RTP'][p]['depthMode'])[-1]  # get last character for depth mode
-				data[f]['XYZ'][p]['PING_MODE'] = mode_dict[mode_idx] + (' (Manual)' if manual_mode else '')
-				data[f]['XYZ'][p]['PULSE_FORM'] = pulse_dict[str(data[f]['RTP'][p]['pulseForm'])]
+				data[f]['XYZ'][p]['PING_MODE'] = mode_dict.get(mode_idx, 'NA') + (' (Manual)' if manual_mode else '')
+				data[f]['XYZ'][p]['PULSE_FORM'] = pulse_dict.get(str(data[f]['RTP'][p]['pulseForm']), 'NA')
 
 				# store default frequency based on model, update from runtime param text in sortCoverageDetections
 				# data[f]['XYZ'][p]['FREQUENCY'] = freq_dict[str(data[f]['XYZ'][p]['MODEL'])]
 				# print('looking at SIS 5 model: ', data[f]['HDR'][p]['echoSounderID'])
-				data[f]['XYZ'][p]['FREQUENCY'] = freq_dict[str(data[f]['HDR'][p]['echoSounderID'])]
+				echo_id = data[f]['HDR'][p].get('echoSounderID', '')
+				data[f]['XYZ'][p]['FREQUENCY'] = freq_dict.get(str(echo_id), 'NA')
 
 				if print_updates:
 					ping = data[f]['XYZ'][p]
@@ -602,7 +678,7 @@ def readGSFswath(self, filename, print_updates=False, parse_params_only=False):
 
 
 def readKMALLswath(self, filename, print_updates=False, include_skm=False, parse_params_only=False,
-                   read_mode='full', save_index_file=True):
+                   read_mode='full', save_index_file=True, index_dir=None):
 	# parse .kmall swath data and relevant parameters for:
 	# 1. coverage (outermost soundings only)
 	# 2. accuracy assessment (full swath)
@@ -613,7 +689,7 @@ def readKMALLswath(self, filename, print_updates=False, include_skm=False, parse
 	# likewise, if params only are parsed, the most recent RTP or IP data are copied to the next valid ping time (and
 	# ensuing XYZ datagrams are skipped until another param datagram is found; no swath data are parsed or stored)
 
-	km = kmall_data(filename, save_index_file=save_index_file)  # kmall_data class inheriting kmall class and adding extract_dg method
+	km = kmall_data(filename, save_index_file=save_index_file, index_dir=index_dir)  # kmall_data class inheriting kmall class and adding extract_dg method
 	begin_file_parse()
 	km.load_or_index_file()
 	km.report_packet_types()
@@ -875,12 +951,19 @@ def verifyModelAndModes(det, verify_modes=True):
 
 class kmall_data(kmall):
 	# test class inheriting kmall class with method to extract any datagram (based on extract attitude method)
-	def __init__(self, filename, dg_name=None, save_index_file=True):
+	def __init__(self, filename, dg_name=None, save_index_file=True, index_dir=None):
 		super(kmall_data, self).__init__(filename)  # pass the filename to kmall module (only argument required)
 		self.save_index_file = save_index_file
+		self.index_dir = _normalized_index_dir(index_dir)
 
 	def _index_cache_path(self):
-		return kmall_index_cache_path(self.filename)
+		return kmall_index_cache_path(self.filename, index_dir=self.index_dir)
+
+	def _index_cache_candidates(self):
+		return kmall_index_cache_candidates(self.filename, index_dir=self.index_dir)
+
+	def _source_key(self):
+		return os.path.normcase(os.path.abspath(self.filename))
 
 	def _apply_index_cache(self, cache):
 		self.file_size = cache['file_size']
@@ -892,18 +975,49 @@ class kmall_data(kmall):
 		# Index is optional; coverage parsing only needs msgoffset/msgtype lists.
 		self.Index = cache.get('Index')
 
+	def _try_load_index_cache(self, cache_path, mtime, size):
+		try:
+			with open(cache_path, 'rb') as cache_fid:
+				cache = pickle.load(cache_fid)
+			if cache.get('mtime') != mtime or cache.get('size') != size:
+				return False
+			source = cache.get('source')
+			if source and source != self._source_key():
+				return False
+			self._apply_index_cache(cache)
+			return True
+		except (OSError, EOFError, pickle.UnpicklingError, KeyError, ValueError, ModuleNotFoundError):
+			try:
+				os.remove(cache_path)
+			except OSError:
+				pass
+			return False
+
 	def _save_index_cache(self, mtime, size):
 		try:
+			cache_path = self._index_cache_path()
+			cache_dir = os.path.dirname(cache_path)
+			if cache_dir:
+				os.makedirs(cache_dir, exist_ok=True)
 			cache = {'mtime': mtime,
 			         'size': size,
+			         'source': self._source_key(),
 			         'file_size': self.file_size,
 			         'msgoffset': self.msgoffset,
 			         'msgsize': self.msgsize,
 			         'msgtime': self.msgtime,
 			         'msgtype': self.msgtype,
 			         'pktcnt': self.pktcnt}
-			with open(self._index_cache_path(), 'wb') as cache_fid:
+			with open(cache_path, 'wb') as cache_fid:
 				pickle.dump(cache, cache_fid, protocol=pickle.HIGHEST_PROTOCOL)
+			# Keep the raw directory clean when using a custom index directory.
+			sidecar = kmall_index_sidecar_path(self.filename)
+			if os.path.normcase(os.path.abspath(cache_path)) != os.path.normcase(os.path.abspath(sidecar)):
+				try:
+					if os.path.exists(sidecar):
+						os.remove(sidecar)
+				except OSError:
+					pass
 		except OSError:
 			pass
 
@@ -915,33 +1029,16 @@ class kmall_data(kmall):
 			self.index_file()
 			return
 
-		cache_path = self._index_cache_path()
-		if os.path.exists(cache_path):
-			try:
-				with open(cache_path, 'rb') as cache_fid:
-					cache = pickle.load(cache_fid)
-				if cache.get('mtime') == st.st_mtime and cache.get('size') == st.st_size:
-					self._apply_index_cache(cache)
-					return
-			except (OSError, EOFError, pickle.UnpicklingError, KeyError, ValueError, ModuleNotFoundError):
-				try:
-					os.remove(cache_path)
-				except OSError:
-					pass
+		preferred = self._index_cache_path()
+		for cache_path in self._index_cache_candidates():
+			if os.path.exists(cache_path) and self._try_load_index_cache(cache_path, st.st_mtime, st.st_size):
+				if self.save_index_file and os.path.normcase(os.path.abspath(cache_path)) != os.path.normcase(os.path.abspath(preferred)):
+					self._save_index_cache(st.st_mtime, st.st_size)
+				return
 
 		self.index_file()
 		if self.save_index_file:
 			self._save_index_cache(st.st_mtime, st.st_size)
-
-	@staticmethod
-	def _outermost_valid_indices(det_types, threshold=0):
-		idx_port = 0
-		idx_stbd = len(det_types) - 1
-		while idx_port < len(det_types) - 1 and det_types[idx_port] > threshold:
-			idx_port += 1
-		while idx_stbd > 0 and det_types[idx_stbd] > threshold:
-			idx_stbd -= 1
-		return idx_port, idx_stbd
 
 	@staticmethod
 	def _sounding_fields_to_dict(fields):
@@ -994,9 +1091,11 @@ class kmall_data(kmall):
 	@staticmethod
 	def _empty_sounding_dict():
 		return {'detectionType': [],
+		        'detectionMethod': [],
 		        'z_reRefPoint_m': [],
 		        'y_reRefPoint_m': [],
 		        'reflectivity1_dB': [],
+		        'reflectivity2_dB': [],
 		        'beamAngleReRx_deg': []}
 
 	def _read_mrz_plot_at_offset(self, offset):
@@ -1042,14 +1141,17 @@ class kmall_data(kmall):
 
 		if num_soundings > 0:
 			chunk = self.FID.read(num_soundings * _KMALL_SOUNDING_SIZE)
-			det_types = np.frombuffer(chunk, dtype=np.uint8).reshape(num_soundings, _KMALL_SOUNDING_SIZE)[:, _KMALL_SOUNDING_DET_TYPE_OFFSET]
-			idx_port, idx_stbd = self._outermost_valid_indices(det_types, threshold=0)
-			if idx_port < idx_stbd:
-				parsed['sounding'] = self._unpack_soundings_bulk(chunk, (idx_port, idx_stbd))
-			elif idx_port == idx_stbd and det_types[idx_port] == 0:
+			sounding_u8 = np.frombuffer(chunk, dtype=np.uint8).reshape(num_soundings, _KMALL_SOUNDING_SIZE)
+			det_types = sounding_u8[:, _KMALL_SOUNDING_DET_TYPE_OFFSET]
+			det_methods = sounding_u8[:, _KMALL_SOUNDING_DET_METHOD_OFFSET]
+			valid = kmall_sounding_valid_mask(det_types, det_methods)
+			idx_port, idx_stbd = outermost_valid_indices(valid)
+			if idx_port is None:
+				parsed['sounding'] = self._empty_sounding_dict()
+			elif idx_port == idx_stbd:
 				parsed['sounding'] = self._unpack_soundings_bulk(chunk, (idx_port,))
 			else:
-				parsed['sounding'] = self._empty_sounding_dict()
+				parsed['sounding'] = self._unpack_soundings_bulk(chunk, (idx_port, idx_stbd))
 		else:
 			parsed['sounding'] = self._empty_sounding_dict()
 

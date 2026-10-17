@@ -26,7 +26,7 @@ Key Features:
 - Interactive data exploration tools
 """
 # Version tracking for the application
-__version__ = "2026.27" 
+__version__ = "2026.28" 
 
 # BSD-3-Clause License
 #
@@ -60,7 +60,7 @@ __version__ = "2026.27"
 
 # Standard library imports
 from PyQt6 import QtWidgets, QtGui, QtCore
-from PyQt6.QtGui import QDoubleValidator
+from PyQt6.QtGui import QDoubleValidator, QIntValidator
 from PyQt6.QtCore import Qt, QSize
 
 import sys
@@ -98,6 +98,42 @@ class ResizableFigureCanvas(FigureCanvas):
 
     def minimumSizeHint(self):
         return QtCore.QSize(0, 0)
+
+    def _has_drawable_size(self, width=None, height=None):
+        w = self.width() if width is None else width
+        h = self.height() if height is None else height
+        return w >= 2 and h >= 2
+
+    def draw(self, *args, **kwargs):
+        # Hidden QTabWidget pages are often 0x0. Matplotlib QtAgg can access-violate
+        # if we draw (or resize) at that size, then show the tab.
+        if not self._has_drawable_size():
+            if not getattr(self, '_logged_skip_draw', False):
+                print(f'skip canvas.draw() at {self.width()}x{self.height()}')
+                self._logged_skip_draw = True
+            return
+        return super().draw(*args, **kwargs)
+
+    def resizeEvent(self, event):
+        size = event.size()
+        if not self._has_drawable_size(size.width(), size.height()):
+            if not getattr(self, '_logged_skip_resize', False):
+                print(f'skip canvas.resizeEvent at {size.width()}x{size.height()}')
+                self._logged_skip_resize = True
+            QtWidgets.QWidget.resizeEvent(self, event)
+            return
+        try:
+            return super().resizeEvent(event)
+        except Exception as exc:
+            print(f'canvas resizeEvent failed: {exc}')
+
+    def paintEvent(self, event):
+        if not self._has_drawable_size():
+            return
+        try:
+            return super().paintEvent(event)
+        except Exception as exc:
+            print(f'canvas paintEvent failed: {exc}')
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -193,6 +229,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.archive_save_dir = config.get("last_archive_save_dir", os.getcwd())
             self.export_save_dir = config.get("last_export_save_dir", os.getcwd())
             self.param_save_dir = config.get("last_param_save_dir", os.getcwd())
+            self.index_dir = config.get("last_index_dir", "")
+            self.use_custom_index_dir = bool(config.get("use_custom_index_dir", False))
         except ImportError:
             # Fallback to current working directory if config loading fails
             self.last_plot_parent_dir = os.getcwd()
@@ -201,9 +239,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.archive_save_dir = os.getcwd()
             self.export_save_dir = os.getcwd()
             self.param_save_dir = os.getcwd()
+            self.index_dir = ""
+            self.use_custom_index_dir = False
         
         # Initialize data model and reference lists
-        self.model_list = ['EM 2040', 'EM 2042', 'EM 302', 'EM 304', 'EM 710', 'EM 712', 'EM 122', 'EM 124']
+        self.model_list = ['EM 2040', 'EM 2042', 'EM 2045', 'EM 302', 'EM 304', 'EM 710', 'EM 712', 'EM 122', 'EM 124']
         self.depth_ref_list = ['Waterline', 'Origin', 'TX Array', 'Raw Data']
         self.top_data_list = []
         self.clim_list = ['All data', 'Filtered data', 'Fixed limits', 'Custom Plot']
@@ -262,8 +302,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.y_all = []
         self.trend_bin_centers = []
         self.trend_bin_means = []
+        self.trend_bin_counts = []
         self.trend_bin_centers_arc = []
         self.trend_bin_means_arc = []
+        self.trend_bin_counts_arc = []
         self.lasso_excluded_indices = set()
         self._lasso_exclude_history = []
         self._lasso_plot_y = None
@@ -363,6 +405,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.load_spec_btn.clicked.connect(lambda: load_spec(self))
         self.remove_spec_btn.clicked.connect(self.remove_selected_spec_curves)
         self.calc_coverage_btn.clicked.connect(lambda: calc_coverage(self))
+        self.index_dir_chk.toggled.connect(self._on_index_dir_toggled)
+        self.index_dir_btn.clicked.connect(self._on_index_dir_btn_clicked)
+        self.index_dir_tb.editingFinished.connect(self._on_index_dir_edited)
         self.save_all_plots_btn.clicked.connect(self.handle_save_all_plots)
         self.import_analysis_group_btn.clicked.connect(self.handle_import_analysis_group)
         
@@ -985,7 +1030,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.load_archive_btn = PushButton('Add Archive PKL', btnw, btnh, 'load_archive_btn',
                                            'Add archive data from a .pkl file')
         self.archive_compression_chk = CheckBox('Enable compression', True, 'archive_compression_chk',
-                                                'Enable gzip compression for archive files (30-70% smaller)')
+                                                'Enable gzip compression for PKL files (30-70% smaller)')
         
         # PKL file management buttons
         self.load_swath_pkl_btn = PushButton('Add PKL Files', btnw, btnh, 'load_swath_pkl_btn',
@@ -995,8 +1040,11 @@ class MainWindow(QtWidgets.QMainWindow):
                                                'Include subdirectories when adding a directory of PKL files')
         self.convert_pickle_btn = PushButton('Convert to Swath PKL', btnw, btnh, 'convert_pickle_btn',
                                              'Convert source files to optimized pickle files for faster loading')
-        self.swath_pkl_compression_chk = CheckBox('Enable compression', True, 'swath_pkl_compression_chk',
-                                                  'Enable gzip compression for Swath PKL files (30-70% smaller)')
+        for convert_pkl_btn in (self.convert_pickle_btn, self.archive_data_btn):
+            convert_pkl_btn.setMinimumWidth(0)
+            convert_pkl_btn.setMaximumWidth(16777215)
+            convert_pkl_btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.swath_pkl_compression_chk = self.archive_compression_chk
         
         # Analysis and plotting buttons
         self.load_spec_btn = PushButton('Load Spec. Curve', btnw, btnh, 'load_spec_btn',
@@ -1007,7 +1055,18 @@ class MainWindow(QtWidgets.QMainWindow):
                                             'Calculate coverage from loaded files')
         self.calc_coverage_btn.setEnabled(False)  # Disable on startup until files are loaded
         self.save_index_chk = CheckBox('Save Index', True, 'save_index_chk',
-                                       'Keep .swathcov.idx sidecar files next to KMALL sources for faster re-indexing')
+                                       'Keep .swathcov.idx files for faster KMALL re-indexing. '
+                                       'Use Index Dir to store them outside the raw directory.')
+        self.index_dir_chk = CheckBox('Index Dir', bool(getattr(self, 'use_custom_index_dir', False)),
+                                      'index_dir_chk',
+                                      'Save and read KMALL index files in a custom directory '
+                                      'instead of next to the raw sources')
+        self.index_dir_tb = LineEdit(getattr(self, 'index_dir', '') or '', 0, btnh, 'index_dir_tb',
+                                     'Directory for KMALL .swathcov.idx files (keeps the raw directory unchanged)')
+        self.index_dir_btn = PushButton('Select Dir', 90, btnh, 'index_dir_btn',
+                                        'Choose the directory used to save and read KMALL index files')
+        self._set_index_dir_controls_enabled(self.index_dir_chk.isChecked())
+        self._update_index_dir_button()
         self.extract_timing_chk = CheckBox('Extract Timing', False, 'extract_timing_chk',
                                            'Parse SKM attitude datagrams and show the Timing plot tab')
         
@@ -1050,7 +1109,9 @@ class MainWindow(QtWidgets.QMainWindow):
         
         # Create file list widgets
         self.file_list = FileList()  # add file list with extended selection and icon size = (0,0) to avoid indent
-        self.file_list.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding, QtWidgets.QSizePolicy.Policy.MinimumExpanding)
+        self.file_list.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.file_list.setMinimumHeight(90)
+        self.file_list.setMaximumHeight(180)
         
         self.swath_pkl_file_list = FileList()  # add swath PKL file list with extended selection capabilities
         self.swath_pkl_file_list.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding, QtWidgets.QSizePolicy.Policy.MinimumExpanding)
@@ -1080,17 +1141,24 @@ class MainWindow(QtWidgets.QMainWindow):
         calc_coverage_row = QtWidgets.QHBoxLayout()
         calc_coverage_row.addWidget(self.calc_coverage_btn, 1)
         calc_coverage_row.addWidget(self.save_index_chk, 1)
+        index_dir_row = QtWidgets.QHBoxLayout()
+        index_dir_row.addWidget(self.index_dir_chk, 0)
+        index_dir_row.addStretch(1)
+        index_dir_row.addWidget(self.index_dir_btn, 0)
+        index_dir_path_row = QtWidgets.QHBoxLayout()
+        index_dir_path_row.addWidget(self.index_dir_tb, 1)
         extract_timing_row = QtWidgets.QHBoxLayout()
+        extract_timing_row.addWidget(self.extract_timing_chk, 0)
         extract_timing_row.addStretch(1)
-        extract_timing_row.addWidget(self.extract_timing_chk, 1)
-        swath_pkl_group_layout = BoxLayout([self.convert_pickle_btn, self.swath_pkl_compression_chk], 'h')
-        archive_group_layout = QtWidgets.QHBoxLayout()
-        archive_group_layout.addWidget(self.archive_data_btn, 1)
-        archive_group_layout.addWidget(self.archive_compression_chk, 1)
-        process_btn_layout = BoxLayout([calc_coverage_row, extract_timing_row], 'v')
+        convert_pkl_btn_row = QtWidgets.QHBoxLayout()
+        convert_pkl_btn_row.addWidget(self.convert_pickle_btn, 1)
+        convert_pkl_btn_row.addWidget(self.archive_data_btn, 1)
+        convert_pkl_layout = BoxLayout([convert_pkl_btn_row, self.archive_compression_chk], 'v')
+        process_btn_layout = BoxLayout(
+            [calc_coverage_row, index_dir_row, index_dir_path_row, extract_timing_row], 'v'
+        )
         process_btn_gb = GroupBox('Swath Coverage Calculation', process_btn_layout, False, False, 'process_btn_gb')
-        convert_swath_pkl_gb = GroupBox('Convert to Swath PKL', swath_pkl_group_layout, False, False, 'convert_swath_pkl_gb')
-        convert_archive_pkl_gb = GroupBox('Convert to Archive PKL', archive_group_layout, False, False, 'convert_archive_pkl_gb')
+        convert_swath_pkl_gb = GroupBox('Convert to PKL', convert_pkl_layout, False, False, 'convert_swath_pkl_gb')
         
         # Show path checkbox and filter for raw swath sources
         self.show_path_chk = CheckBox('Show Path', False, 'show_path_chk',
@@ -1102,7 +1170,7 @@ class MainWindow(QtWidgets.QMainWindow):
         
         # Swath sources file list with show path checkbox and file controls
         swath_sources_layout = QtWidgets.QVBoxLayout()
-        swath_sources_layout.addWidget(self.file_list)
+        swath_sources_layout.addWidget(self.file_list, 0)
         swath_sources_layout.addLayout(self._make_show_path_filter_row(self.show_path_chk, self.file_list_filter))
         raw_add_layout = QtWidgets.QHBoxLayout()
         raw_add_layout.addWidget(self.add_file_btn, 1)
@@ -1127,10 +1195,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         
         # Combine raw swath components
-        raw_swath_layout.addWidget(swath_sources_gb, 1)  # Give file list more space
+        raw_swath_layout.addWidget(swath_sources_gb, 0)
         raw_swath_layout.addWidget(process_btn_gb, 0)  # Minimal space for buttons
         raw_swath_layout.addWidget(convert_swath_pkl_gb, 0)
-        raw_swath_layout.addWidget(convert_archive_pkl_gb, 0)
         raw_swath_layout.addStretch()
         raw_swath_widget.setLayout(raw_swath_layout)
         self.sources_tab_widget.addTab(raw_swath_widget, "Raw")
@@ -1482,8 +1549,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def update_save_plots_button_color(self):
         """
-        Update the Save All Plots button color based on data availability.
-        Green text when data is available, default color when not.
+        Update the Export Analysis button style based on data availability.
+        Bold orange text when data is available, default style when not.
         """
         has_data = False
         
@@ -1499,9 +1566,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, 'data_new') and self.data_new:
             has_data = True
         
-        # Set button color
         if has_data:
-            self.save_all_plots_btn.setStyleSheet("background-color: lightgreen; color: black; font-weight: bold;")
+            self.save_all_plots_btn.setStyleSheet("QPushButton { color: #E67E00; font-weight: bold; }")
         else:
             self.save_all_plots_btn.setStyleSheet("")
 
@@ -2491,20 +2557,15 @@ class MainWindow(QtWidgets.QMainWindow):
         dec_fac_layout = BoxLayout([dec_fac_lbl, self.dec_fac_tb], 'h')
         pt_count_layout = BoxLayout([max_count_layout, dec_fac_layout], 'v')
         self.pt_count_gb = GroupBox('Limit plotted point count (plot faster)', pt_count_layout, True, True, 'pt_ct_gb')
-        self.pt_count_gb.setToolTip('To maintain reasonable plot and refresh speeds, the display will be limited '
-                                   'by default to a total of ' + str(self.n_points_max_default) + ' soundings.  '
-                                   'The limit is applied to new and archive datasets separately.  If needed, the user '
-                                   'may specify a custom maximum point count.\n\n'
-                                   'Reduction of each dataset is accomplished by simple decimation as a final step '
-                                   'after all user-defined filtering (depth, angle, backscatter, etc.).  Non-integer '
-                                   'decimation factors are handled using nearest-neighbor interpolation; soundings '
-                                   'are not altered, just downsampled to display the maximum count allowed by the '
-                                   'user parameters.'
-                                   '\n\nAlternatively, the user may also specify a custom decimation factor.  '
-                                   'Each dataset will be downsampled according to the more aggressive of the two '
-                                   'inputs (max. count or dec. fac.) to achieve the greatest reduction in total '
-                                   'displayed sounding count.  Unchecking these options will revert to the default.  '
-                                   'In any case, large sounding counts may significantly slow the plotting process.')
+        self.pt_count_gb.setToolTip('When checked, the display is limited to a total of '
+                                   + str(self.n_points_max_default) + ' soundings by default (new and archive '
+                                   'datasets separately).  Specify a custom maximum count and/or a custom '
+                                   'decimation factor; the more aggressive of the two is used.\n\n'
+                                   'Reduction is simple decimation after all user-defined filtering '
+                                   '(depth, angle, backscatter, etc.).  Non-integer decimation factors use '
+                                   'nearest-neighbor interpolation; soundings are not altered, just downsampled.\n\n'
+                                   'Uncheck this option to plot every filtered sounding (no 50,000-point cap).  '
+                                   'Large sounding counts may significantly slow the plotting process.')
 
         # add swath PKL decimation options for memory management
         swath_pkl_max_lbl = Label('Max points per file (0-inf):', width=140, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
@@ -2741,16 +2802,16 @@ class MainWindow(QtWidgets.QMainWindow):
         trend_steps_layout = BoxLayout([trend_steps_lbl, self.trend_steps_cbox], 'h')
 
         trend_min_points_lbl = Label('Min Points:', width=70,
-                                       alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+                                       alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        trend_min_points_lbl.setFixedWidth(70)
         self.trend_min_points_tb = LineEdit('10', 60, 20, 'trend_min_points_tb',
-                                            'Minimum number of points required per depth band for trend width (otherwise width=0)')
-        # Integer-ish validator (0 decimal places)
-        self.trend_min_points_tb.setValidator(QDoubleValidator(1, np.inf, 0))
-        # Force left alignment so it lines up with the other rows in the Calculate groupbox
+                                            'Minimum number of soundings required per depth band for trend width (otherwise width=0)')
+        self.trend_min_points_tb.setValidator(QIntValidator(1, 999999999))
+        self.trend_min_points_tb.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         trend_min_points_layout = BoxLayout(
             [trend_min_points_lbl, self.trend_min_points_tb],
             'h',
-            False,
+            True,
             (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         )
 
@@ -2817,8 +2878,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.trend_steps_cbox.currentTextChanged.connect(lambda: refresh_plot(self))
         # When Method changes, refresh plot so trend is recalculated and redrawn
         self.trend_method_cbox.currentTextChanged.connect(lambda: refresh_plot(self))
-        # When Min Points changes, refresh plot so trend is recalculated and redrawn
-        self.trend_min_points_tb.returnPressed.connect(lambda: refresh_plot(self))
+        # When Min Points changes, recalculate trend (Enter or leaving the field)
+        self.trend_min_points_tb.editingFinished.connect(self._on_trend_min_points_changed)
 
         # add tabs to tab layout
         self.tabs.addTab(self.tab1, 'Plot')
@@ -2905,6 +2966,17 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
 
+    def _on_trend_min_points_changed(self):
+        """Recalculate trend when Min Points is committed; skip quietly if no coverage is loaded."""
+        is_archive = False
+        if hasattr(self, 'trend_source_cbox'):
+            is_archive = str(self.trend_source_cbox.currentText()) == 'Archive'
+        z = getattr(self, 'z_all_arc' if is_archive else 'z_all', [])
+        y = getattr(self, 'y_all_arc' if is_archive else 'y_all', [])
+        if z is None or y is None or len(z) == 0 or len(y) == 0:
+            return
+        self._handle_calc_trend_clicked()
+
     def _handle_calc_trend_clicked(self):
         """Calculate coverage trend for current source (New/Archive) and update Trend tab / plot."""
         # Determine whether to use new or archive data based on Trend tab Source combo
@@ -2914,7 +2986,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Use stored y_all/z_all from last plotting pass
         z = getattr(self, 'z_all_arc' if is_archive else 'z_all', [])
         y = getattr(self, 'y_all_arc' if is_archive else 'y_all', [])
-        if not z or not y:
+        if z is None or y is None or len(z) == 0 or len(y) == 0:
             if hasattr(self, 'update_log'):
                 self.update_log('No coverage data available to calculate trend', 'red')
             return
@@ -3271,6 +3343,78 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.edit_width_btn.setText('Click Here to Stop Editing')
             # else nothing to edit (no trend on plot)
 
+
+    def _index_dir_path(self):
+        if hasattr(self, 'index_dir_tb'):
+            return self.index_dir_tb.text().strip()
+        return (getattr(self, 'index_dir', '') or '').strip()
+
+    def _update_index_dir_button(self):
+        if not hasattr(self, 'index_dir_btn'):
+            return
+        if self._index_dir_path():
+            self.index_dir_btn.setText('Remove Dir')
+            self.index_dir_btn.setToolTip('Clear the custom KMALL index directory')
+        else:
+            self.index_dir_btn.setText('Select Dir')
+            self.index_dir_btn.setToolTip('Choose the directory used to save and read KMALL index files')
+
+    def _set_index_dir_controls_enabled(self, enabled):
+        if hasattr(self, 'index_dir_tb'):
+            self.index_dir_tb.setEnabled(bool(enabled))
+        if hasattr(self, 'index_dir_btn'):
+            self.index_dir_btn.setEnabled(bool(enabled))
+        self._update_index_dir_button()
+
+    def _save_index_dir_prefs(self):
+        self.index_dir = self._index_dir_path()
+        use_custom = bool(getattr(self, 'index_dir_chk', None) and self.index_dir_chk.isChecked())
+        self.use_custom_index_dir = use_custom
+        config = load_session_config()
+        config['use_custom_index_dir'] = use_custom
+        config['last_index_dir'] = getattr(self, 'index_dir', '') or ''
+        save_session_config(config)
+        self._update_index_dir_button()
+
+    def _on_index_dir_edited(self):
+        self._save_index_dir_prefs()
+
+    def _on_index_dir_toggled(self, checked):
+        self._set_index_dir_controls_enabled(checked)
+        if checked and not self._index_dir_path():
+            if not self.select_index_dir():
+                self.index_dir_chk.blockSignals(True)
+                self.index_dir_chk.setChecked(False)
+                self.index_dir_chk.blockSignals(False)
+                self._set_index_dir_controls_enabled(False)
+        self._save_index_dir_prefs()
+
+    def _on_index_dir_btn_clicked(self):
+        if self._index_dir_path():
+            self._clear_index_dir()
+        else:
+            self.select_index_dir()
+
+    def _clear_index_dir(self):
+        self.index_dir = ''
+        if hasattr(self, 'index_dir_tb'):
+            self.index_dir_tb.setText('')
+        self._save_index_dir_prefs()
+
+    def select_index_dir(self):
+        """Choose the directory used to save and read KMALL index files."""
+        current = self._index_dir_path() or (getattr(self, 'index_dir', '') or '')
+        start_dir = current if current and os.path.isdir(current) else os.getcwd()
+        selected_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self, 'Select KMALL index directory', start_dir
+        )
+        if not selected_dir:
+            return False
+        self.index_dir = selected_dir
+        if hasattr(self, 'index_dir_tb'):
+            self.index_dir_tb.setText(selected_dir)
+        self._save_index_dir_prefs()
+        return True
 
     def add_pkl_files_from_directory(self):
         """Add PKL files from a selected directory"""
@@ -3772,8 +3916,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if hasattr(self, 'dec_fac_tb'):
                 key_parts.append(f"dec_fac:{self.dec_fac_tb.text()}")
         else:
-            if hasattr(self, 'n_points_max_default'):
-                key_parts.append(f"max_count_default:{self.n_points_max_default}")
+            key_parts.append("pt_limit:off")
         
         # Archive flag
         key_parts.append(f"archive:{is_archive}")
@@ -3840,6 +3983,8 @@ def _apply_dark_fusion_theme(app):
 
 
 if __name__ == '__main__':
+    import faulthandler
+    faulthandler.enable()
     app = QtWidgets.QApplication(sys.argv)
     _apply_dark_fusion_theme(app)
 

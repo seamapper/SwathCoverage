@@ -21,6 +21,38 @@ def split_stored_path(path):
 	return os.path.dirname(stored), os.path.basename(stored)
 
 
+_WC_COMPANION_EXTS = {
+	'.kmall': ('.kmwcd',),
+	'.all': ('.wcd',),
+}
+
+
+def companion_watercolumn_path(swath_path):
+	"""Return the matching water-column file next to a .kmall/.all source, or None."""
+	if not swath_path:
+		return None
+	directory, basename = os.path.split(swath_path)
+	stem, ext = os.path.splitext(basename)
+	wanted = _WC_COMPANION_EXTS.get(ext.lower())
+	if not wanted:
+		return None
+	wanted_l = {e.lower() for e in wanted}
+	for wc_ext in wanted:
+		candidate = os.path.join(directory, stem + wc_ext)
+		if os.path.isfile(candidate):
+			return candidate
+	try:
+		for name in os.listdir(directory or '.'):
+			n_stem, n_ext = os.path.splitext(name)
+			if n_stem.lower() == stem.lower() and n_ext.lower() in wanted_l:
+				candidate = os.path.join(directory, name)
+				if os.path.isfile(candidate):
+					return candidate
+	except OSError:
+		pass
+	return None
+
+
 def get_current_file_list(self):  # get current list of files in qlistwidget
 	list_items = []
 	for f in range(self.file_list.count()):
@@ -381,7 +413,11 @@ def update_system_info(self, det, force_update=False, fname_str_replace=''):
 			self.model_name = 'EM ' + str(det['model'][0])
 
 			if not self.model_updated or force_update:
-				self.model_cbox.setCurrentIndex(self.model_cbox.findText(self.model_name))
+				idx = self.model_cbox.findText(self.model_name)
+				if idx < 0:
+					self.model_cbox.addItem(self.model_name)
+					idx = self.model_cbox.findText(self.model_name)
+				self.model_cbox.setCurrentIndex(idx)
 				update_log(self, 'Updated model to ' + self.model_cbox.currentText() + ' (first model found)')
 				self.model_updated = True
 
