@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Created on Fri Feb 15 14:33:30 2019
+Originally Created on Fri Feb 15 14:33:30 2019
 
 @author: kjerram and pjohnson
 
@@ -8,22 +8,26 @@ Center for Coastal and Ocean Mapping (CCOM)/ Joint Hydrographic Center (JHC), Un
 
 Multibeam Echosounder Assessment Toolkit: Swath Coverage Plotter
 
-This application provides a comprehensive GUI for analyzing and visualizing 
-multibeam sonar data from Kongsberg systems (EM series). It supports:
-- Loading and processing KMALL and ALL format files
-- Converting data to compressed PKL format for faster loading
-- Generating various plot types (depth, backscatter, ping mode, etc.)
-- Coverage analysis and trend calculations
-- Data archiving and export functionality
-- Interactive plotting with hover information
-- Configurable color schemes and plot parameters
+GUI for analyzing swath coverage from Kongsberg EM-series files (KMALL/ALL)
+and, optionally, GSF via mbtoolkit. Raw files can be converted to compressed
+Swath PKL or Archive PKL for faster reload.
 
-Key Features:
-- Real-time data visualization with matplotlib integration
-- Session persistence for directory preferences
-- Gzip compression for PKL files
-- Multiple plot types and export options
-- Interactive data exploration tools
+Plot tabs: Depth, Backscatter, Depth Mode, Pulse Form, Swath Mode, Frequency,
+Speed, Data Rate, Timing (when Extract Timing is enabled), Parameters, and
+About This Program.
+
+Right-panel Plot controls are grouped by task: Plot title, Data layers, Point
+style, Color scale, Axis limits, Overlays, and Data Rate / Timing. Filter
+controls include lasso exclude plus angle, depth, width, backscatter, speed,
+and runtime-limit filters. The Trend tab calculates, digitizes, edits, and
+exports a coverage trend (Gap Filler).
+
+Key features:
+- Fast KMALL coverage reads (outermost valid soundings; dual-head combined envelope)
+- Optional Save Index sidecars and Extract Timing
+- Analysis group export/import (plots, settings, sources)
+- Enter-to-commit numeric fields and session persistence
+- Dark Fusion theme
 """
 # Version tracking for the application
 __version__ = "2026.29" 
@@ -538,6 +542,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 gb._keep_child_widgets_enabled()
 
         self.clim_cbox.activated.connect(lambda _: self.update_filter_widget_styling())
+        self.match_data_cmodes_chk.stateChanged.connect(lambda _: self._update_data_rate_colormap_enabled())
         self.update_filter_widget_styling()
 
     _LINEEDIT_ACTIVE_STYLE = """
@@ -2200,34 +2205,45 @@ class MainWindow(QtWidgets.QMainWindow):
         # Export Gap Filler button (exports current trend from Trend tab)
         self.export_gf_btn = PushButton('Export Gap Filler', 100, 20, 'export_gf_btn',
                                              'Export text file of swath coverage trend for Gap Filler import')
-        model_tb_lbl = Label('Model:', width=100, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.model_cbox = ComboBox(self.model_list, 100, 20, 'model_cbox', 'Select the model')
+        title_lbl_w = 80
+        model_tb_lbl = Label('Model:', width=title_lbl_w,
+                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        model_tb_lbl.setFixedWidth(title_lbl_w)
+        self.model_cbox = ComboBox(self.model_list, 120, 20, 'model_cbox', 'Select the model')
         self.show_model_chk = CheckBox('', True, 'show_model_chk', 'Show model in plot title')
-        model_info_layout_left = BoxLayout([model_tb_lbl, self.model_cbox], 'h',
-                                           alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        model_info_layout = BoxLayout([model_info_layout_left, self.show_model_chk], 'h',
-                                      alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
 
-        ship_tb_lbl = Label('Ship Name:', width=100, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.ship_tb = LineEdit('R/V Unsinkable II', 100, 20, 'ship_tb', 'Enter the ship name')
+        ship_tb_lbl = Label('Ship name:', width=title_lbl_w,
+                            alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        ship_tb_lbl.setFixedWidth(title_lbl_w)
+        self.ship_tb = LineEdit('R/V Unsinkable II', 120, 20, 'ship_tb', 'Enter the ship name')
         self.show_ship_chk = CheckBox('', True, 'show_ship_chk', 'Show ship name in plot title')
-        ship_info_layout_left = BoxLayout([ship_tb_lbl, self.ship_tb], 'h',
-                                          alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        ship_info_layout = BoxLayout([ship_info_layout_left, self.show_ship_chk], 'h',
-                                     alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
 
-        cruise_tb_lbl = Label('Description:', width=100, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.cruise_tb = LineEdit('A 3-hour tour', 100, 20, 'cruise_tb', 'Enter the description')
+        cruise_tb_lbl = Label('Description:', width=title_lbl_w,
+                              alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        cruise_tb_lbl.setFixedWidth(title_lbl_w)
+        self.cruise_tb = LineEdit('A 3-hour tour', 120, 20, 'cruise_tb', 'Enter the description')
         self.show_cruise_chk = CheckBox('', True, 'show_cruise_chk', 'Show cruise in plot title')
-        cruise_info_layout_left = BoxLayout([cruise_tb_lbl, self.cruise_tb], 'h',
-                                            alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        cruise_info_layout = BoxLayout([cruise_info_layout_left, self.show_cruise_chk], 'h',
-                                       alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
 
-        self.custom_info_gb = GroupBox('Use Custom System Information',
-                                       BoxLayout([model_info_layout, ship_info_layout, cruise_info_layout], 'v'),
-                                       True, False, 'custom_info_gb')
-        self.custom_info_gb.setToolTip('Add system/cruise info; system info parsed from the file is used if available')
+        title_grid = QtWidgets.QGridLayout()
+        title_grid.setContentsMargins(4, 4, 4, 4)
+        title_grid.setHorizontalSpacing(6)
+        title_grid.setVerticalSpacing(4)
+        show_hdr = Label('Show', 36, 20, 'title_show_hdr',
+                         (Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter))
+        title_grid.addWidget(show_hdr, 0, 2)
+        title_grid.addWidget(model_tb_lbl, 1, 0)
+        title_grid.addWidget(self.model_cbox, 1, 1)
+        title_grid.addWidget(self.show_model_chk, 1, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        title_grid.addWidget(ship_tb_lbl, 2, 0)
+        title_grid.addWidget(self.ship_tb, 2, 1)
+        title_grid.addWidget(self.show_ship_chk, 2, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        title_grid.addWidget(cruise_tb_lbl, 3, 0)
+        title_grid.addWidget(self.cruise_tb, 3, 1)
+        title_grid.addWidget(self.show_cruise_chk, 3, 2, alignment=Qt.AlignmentFlag.AlignCenter)
+        title_grid.setColumnStretch(1, 1)
+
+        self.custom_info_gb = GroupBox('Plot title', title_grid, True, False, 'custom_info_gb')
+        self.custom_info_gb.setToolTip('Add system/cruise info for the plot title; parsed system info is used if available')
 
         # add depth reference options and groupbox
         self.ref_cbox = ComboBox(self.depth_ref_list, 100, 20, 'ref_cbox',
@@ -2247,9 +2263,10 @@ class MainWindow(QtWidgets.QMainWindow):
                                  'Raw: use the native depths and acrosstrack distances parsed from the file '
                                  '(.all: referenced to TX array; .kmall: referenced to mapping system origin)')
 
-        depth_ref_lbl = Label('Reference Data To:', 100, 20, 'depth_ref_lbl', (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        depth_ref_lbl = Label('Reference data to:', 110, 20, 'depth_ref_lbl',
+                              (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        depth_ref_lbl.setFixedWidth(110)
         depth_ref_layout = BoxLayout([depth_ref_lbl, self.ref_cbox], 'h')
-        self.depth_ref_gb = GroupBox('Depth Reference', depth_ref_layout, False, False, 'depth_ref_gb')
 
         # add point color options for swath data (was new data)
         self.show_data_chk = CheckBox('Swath Data', True, 'show_data_chk', 'Show swath data')
@@ -2274,11 +2291,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.color_arc = QtGui.QColor('lightGray')
         archive_data_color_layout = BoxLayout([self.archive_data_color_by_type_radio, self.archive_data_single_color_radio, self.archive_data_color_btn], 'v')
         cbox_layout_arc = BoxLayout([self.show_data_chk_arc, archive_data_color_layout], 'v')
-        cmode_layout = BoxLayout([cbox_layout_new, cbox_layout_arc], 'h')
+        swath_col = QtWidgets.QWidget()
+        swath_col.setLayout(cbox_layout_new)
+        arc_col = QtWidgets.QWidget()
+        arc_col.setLayout(cbox_layout_arc)
+        cmode_layout = BoxLayout([swath_col, arc_col], 'h')
 
         # add selection for data to plot last (on top)
-        top_data_lbl = Label('Plot data on top:', width=90, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.top_data_cbox = ComboBox(self.top_data_list, 90, 20, 'top_data_cbox',
+        top_data_lbl = Label('Plot on top:', width=90,
+                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        top_data_lbl.setFixedWidth(90)
+        self.top_data_cbox = ComboBox(self.top_data_list, 110, 20, 'top_data_cbox',
                                       'Select the loaded dataset to plot last (on top)\n\n'
                                       'NOTE: the colorbar or legend, if shown, will correspond to the "top" dataset; '
                                       'the colorbar or legend may not clearly represent all data shown if '
@@ -2286,9 +2309,16 @@ class MainWindow(QtWidgets.QMainWindow):
                                       'b) the new and archive color modes do not match.')
         top_data_layout = BoxLayout([top_data_lbl, self.top_data_cbox], 'h')
 
+        data_layers_gb = GroupBox(
+            'Data layers',
+            BoxLayout([depth_ref_layout, cmode_layout, top_data_layout], 'v'),
+            False, False, 'data_layers_gb')
+
         # add color limit options
-        clim_cbox_lbl = Label('Scale colormap to:', width=90, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.clim_cbox = ComboBox(self.clim_list, 90, 20, 'clim_cbox',
+        clim_cbox_lbl = Label('Scale colormap to:', width=110,
+                              alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        clim_cbox_lbl.setFixedWidth(110)
+        self.clim_cbox = ComboBox(self.clim_list, 120, 20, 'clim_cbox',
                                   'Scale the colormap limits to fit all unfiltered data, user-filtered '
                                   'data (e.g., masked for depth or backscatter), or fixed values.\n\n'
                                   'If the same color mode is used for new and archive data, then the colormap '
@@ -2300,68 +2330,75 @@ class MainWindow(QtWidgets.QMainWindow):
                                   'Note: The order of plotting can be reversed by the user, e.g., to '
                                   'plot archive data on top.')
         clim_options_layout = BoxLayout([clim_cbox_lbl, self.clim_cbox], 'h')
-        data_rate_cmap_lbl = Label('Data Rate Colormap:', width=90,
-                                   alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        data_rate_cmap_lbl = Label('Colormap:', width=90,
+                                   alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        data_rate_cmap_lbl.setFixedWidth(90)
         self.data_rate_cmap_cbox = ComboBox(
             ['Depth', 'Backscatter', 'Depth Mode', 'Pulse Form', 'Swath Mode', 'Frequency'],
-            90, 20, 'data_rate_cmap_cbox',
+            120, 20, 'data_rate_cmap_cbox',
             'Select the variable used to color points on the Data Rate and Ping Interval plots.'
         )
         data_rate_cmap_layout = BoxLayout([data_rate_cmap_lbl, self.data_rate_cmap_cbox], 'h')
-        pt_param_layout_top = BoxLayout([top_data_layout, clim_options_layout, data_rate_cmap_layout], 'v')
-        pt_param_layout_top.addStretch()
 
         # add fixed color limit options
-        min_clim_lbl = Label('Min:', width=40, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.min_clim_tb = LineEdit(str(self.clim_last_user['depth'][0]), 40, 20, 'min_clim_tb',
-                                    'Set the minimum color limit')
-        min_clim_layout = BoxLayout([min_clim_lbl, self.min_clim_tb], 'h')
-        max_clim_lbl = Label('Max:', width=40, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.max_clim_tb = LineEdit(str(self.clim_last_user['depth'][1]), 40, 20, 'max_clim_tb',
-                                    'Set the maximum color limit')
-        max_clim_layout = BoxLayout([max_clim_lbl, self.max_clim_tb], 'h')
+        min_clim_lbl = Label('Min:', width=40,
+                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        self.min_clim_tb = LineEdit(str(self.clim_last_user['depth'][0]), 50, 20, 'min_clim_tb',
+                                    'Set the minimum color limit (used when Scale colormap to is Fixed limits)')
+        max_clim_lbl = Label('Max:', width=40,
+                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        self.max_clim_tb = LineEdit(str(self.clim_last_user['depth'][1]), 50, 20, 'max_clim_tb',
+                                    'Set the maximum color limit (used when Scale colormap to is Fixed limits)')
         self.min_clim_tb.setValidator(QDoubleValidator(-1*np.inf, np.inf, 2))
         self.max_clim_tb.setValidator(QDoubleValidator(-1*np.inf, np.inf, 2))
-
-        pt_param_layout_right = BoxLayout([min_clim_layout, max_clim_layout], 'v')
+        clim_lim_layout = BoxLayout([min_clim_lbl, self.min_clim_tb, max_clim_lbl, self.max_clim_tb], 'h')
+        color_scale_gb = GroupBox(
+            'Color scale',
+            BoxLayout([clim_options_layout, clim_lim_layout], 'v'),
+            False, False, 'color_scale_gb')
 
         # add point size and opacity comboboxes
         self.pt_size_cbox = ComboBox([str(pt) for pt in range(1,11)], 45, 20, 'pt_size_cbox', 'Select point size')
         self.pt_size_cbox.setCurrentIndex(4)
-
-        # set point size layout
-        pt_size_lbl = Label('Point size:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        pt_size_lbl = Label('Point size:', width=80,
+                            alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        pt_size_lbl.setFixedWidth(80)
         pt_size_layout = BoxLayout([pt_size_lbl, self.pt_size_cbox], 'h')
-        pt_size_layout.addStretch()
 
-        # add point transparency/opacity slider (can help to visualize density of data)
-        pt_alpha_lbl = Label('Opacity (%):', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        pt_alpha_lbl = Label('Opacity (%):', width=80,
+                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        pt_alpha_lbl.setFixedWidth(80)
         self.pt_alpha_cbox = ComboBox([str(10 * pt) for pt in range(1,11)], 45, 20, 'pt_alpha_cbox', 'Select opacity')
-        self.pt_alpha_cbox.setCurrentIndex(self.pt_alpha_cbox.count() - 1)  # update opacity to greatest value
+        self.pt_alpha_cbox.setCurrentIndex(self.pt_alpha_cbox.count() - 1)
         pt_alpha_layout = BoxLayout([pt_alpha_lbl, self.pt_alpha_cbox], 'h')
-        pt_alpha_layout.addStretch()
-
-        # set final point parameter layout with color modes, colorscale limit options, point size, and opacity
-        pt_param_layout_left = BoxLayout([pt_size_lbl, pt_alpha_lbl], 'v')
-        pt_param_layout_center = BoxLayout([self.pt_size_cbox, self.pt_alpha_cbox], 'v')
-        pt_param_layout_bottom = BoxLayout([pt_param_layout_left, pt_param_layout_center, pt_param_layout_right], 'h')
-        pt_param_layout = BoxLayout([cmode_layout, pt_param_layout_top, pt_param_layout_bottom], 'v')
-        pt_param_gb = GroupBox('Point style', pt_param_layout, False, False, 'pt_param_gb')
+        pt_param_gb = GroupBox(
+            'Point style',
+            BoxLayout([pt_size_layout, pt_alpha_layout], 'v'),
+            False, False, 'pt_param_gb')
 
         # add custom plot axis limits
-        min_z_lbl = Label('Min:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        max_z_lbl = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        max_x_lbl = Label('Swath Width:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        max_dr_lbl = Label('Data rate:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        max_pi_lbl = Label('Ping int.:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        axis_lbl_w = 80
+        min_z_lbl = Label('Depth min:', width=axis_lbl_w,
+                          alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        min_z_lbl.setFixedWidth(axis_lbl_w)
+        max_z_lbl = Label('Depth max:', width=axis_lbl_w,
+                          alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        max_z_lbl.setFixedWidth(axis_lbl_w)
+        max_x_lbl = Label('Swath width:', width=axis_lbl_w,
+                          alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        max_x_lbl.setFixedWidth(axis_lbl_w)
+        max_dr_lbl = Label('Data rate:', width=axis_lbl_w,
+                           alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        max_dr_lbl.setFixedWidth(axis_lbl_w)
+        max_pi_lbl = Label('Ping int.:', width=axis_lbl_w,
+                           alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
+        max_pi_lbl.setFixedWidth(axis_lbl_w)
 
-        self.min_z_tb = LineEdit('', 40, 20, 'min_z_tb', 'Set the minimum depth of the plot')
+        self.min_z_tb = LineEdit('', 50, 20, 'min_z_tb', 'Set the minimum depth of the plot')
         self.min_z_tb.setValidator(QDoubleValidator(0, 15000, 2))
-        self.max_z_tb = LineEdit('', 40, 20, 'max_z_tb', 'Set the maximum depth of the plot')
-        # Validator will be updated dynamically to ensure max >= min
+        self.max_z_tb = LineEdit('', 50, 20, 'max_z_tb', 'Set the maximum depth of the plot')
         self.max_z_tb.setValidator(QDoubleValidator(0, 15000, 2))
-        
-        # Connect validators to ensure min < max
+
         def update_max_z_validator():
             if self.min_z_tb.text():
                 try:
@@ -2369,7 +2406,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.max_z_tb.setValidator(QDoubleValidator(min_val, 15000, 2))
                 except ValueError:
                     pass
-        
+
         def update_min_z_validator():
             if self.max_z_tb.text():
                 try:
@@ -2377,27 +2414,33 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.min_z_tb.setValidator(QDoubleValidator(0, max_val, 2))
                 except ValueError:
                     pass
-        
+
         self.min_z_tb.textChanged.connect(update_max_z_validator)
         self.max_z_tb.textChanged.connect(update_min_z_validator)
-        
-        # Create Depth groupbox with Min and Max depth parameters
-        depth_layout = BoxLayout([min_z_lbl, self.min_z_tb, max_z_lbl, self.max_z_tb], 'h')
-        depth_gb = GroupBox('Depth', depth_layout, False, False, 'depth_plot_lim_gb')
-        
-        self.max_x_tb = LineEdit('', 40, 20, 'max_x_tb', 'Set the maximum width of the plot')
+
+        self.max_x_tb = LineEdit('', 50, 20, 'max_x_tb', 'Set the maximum width of the plot')
         self.max_x_tb.setValidator(QDoubleValidator(0, 30000, 2))
-        self.max_dr_tb = LineEdit('', 40, 20, 'max_dr_tb', 'Set the maximum data rate of the plot')
+        self.max_dr_tb = LineEdit('', 50, 20, 'max_dr_tb', 'Set the maximum data rate of the plot')
         self.max_dr_tb.setValidator(QDoubleValidator(0, np.inf, 2))
-        self.max_pi_tb = LineEdit('', 40, 20, 'max_pi_tb', 'Set the maximum ping interval of the plot')
+        self.max_pi_tb = LineEdit('', 50, 20, 'max_pi_tb', 'Set the maximum ping interval of the plot')
         self.max_pi_tb.setValidator(QDoubleValidator(0, np.inf, 2))
-        
-        # Layout: Depth groupbox at top, then Width, then Data rate and Ping int.
-        plot_lim_layout_width = BoxLayout([max_x_lbl, self.max_x_tb], 'h')
-        plot_lim_layout_lower = BoxLayout([max_dr_lbl, self.max_dr_tb, max_pi_lbl, self.max_pi_tb], 'h')
-        plot_lim_layout = BoxLayout([depth_gb, plot_lim_layout_width, plot_lim_layout_lower], 'v')
-        self.plot_lim_gb = GroupBox('Use Custom Plot Limits', plot_lim_layout, True, False, 'plot_lim_gb')
-        self.plot_lim_gb.setToolTip('Set minimum and maximum depth and width (0-30000 m) to override automatic plot scaling.')
+
+        axis_grid = QtWidgets.QGridLayout()
+        axis_grid.setContentsMargins(4, 4, 4, 4)
+        axis_grid.setHorizontalSpacing(6)
+        axis_grid.setVerticalSpacing(4)
+        axis_grid.addWidget(min_z_lbl, 0, 0)
+        axis_grid.addWidget(self.min_z_tb, 0, 1)
+        axis_grid.addWidget(max_z_lbl, 0, 2)
+        axis_grid.addWidget(self.max_z_tb, 0, 3)
+        axis_grid.addWidget(max_x_lbl, 1, 0)
+        axis_grid.addWidget(self.max_x_tb, 1, 1)
+        axis_grid.addWidget(max_dr_lbl, 2, 0)
+        axis_grid.addWidget(self.max_dr_tb, 2, 1)
+        axis_grid.addWidget(max_pi_lbl, 2, 2)
+        axis_grid.addWidget(self.max_pi_tb, 2, 3)
+        self.plot_lim_gb = GroupBox('Axis limits', axis_grid, True, False, 'plot_lim_gb')
+        self.plot_lim_gb.setToolTip('Override automatic axis scaling for depth, swath width, data rate, and ping interval.')
 
         # add custom swath angle limits
         min_angle_lbl = Label('Min:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
@@ -2591,40 +2634,40 @@ class MainWindow(QtWidgets.QMainWindow):
                                          'consume excessive memory.')
 
         # add swath angle line controls in chackable groupbox
-        angle_lines_lbl_max = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        angle_lines_lbl_max = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
         self.angle_lines_tb_max = LineEdit('75', 40, 20, 'angle_lines_tb_max', 'Set the angle line maximum (0-90 deg)')
         self.angle_lines_tb_max.setValidator(QDoubleValidator(0, 90, 2))
-        angle_lines_lbl_int = Label('Interval:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        angle_lines_lbl_int = Label('Interval:', width=50, alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
         self.angle_lines_tb_int = LineEdit('15', 40, 20, 'angle_lines_tb_int', 'Set the angle line interval (5-30 deg)')
         self.angle_lines_tb_int.setValidator(QDoubleValidator(5, 30, 2))
         angle_lines_layout = BoxLayout([angle_lines_lbl_max, self.angle_lines_tb_max,
                                         angle_lines_lbl_int, self.angle_lines_tb_int], 'h')
-        self.angle_lines_gb = GroupBox('Show swath angle lines', angle_lines_layout, True, False, 'angle_lines_gb')
+        self.angle_lines_gb = GroupBox('Angle lines', angle_lines_layout, True, False, 'angle_lines_gb')
         self.angle_lines_gb.setToolTip('Plot swath angle lines.\n\n'
                                        'Specify a custom maximum (0-90 deg) and interval (5-30 deg).\n\n'
                                        'These lines represent the achieved swath angles (calculated simply from depth '
                                        'and acrosstrack distance) and may differ from RX beam angles.')
 
         # add water depth multiple (N*WD) line controls in checkable groupbox
-        n_wd_lines_lbl_max = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        n_wd_lines_lbl_max = Label('Max:', width=50, alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
         self.n_wd_lines_tb_max = LineEdit('7', 40, 20, 'n_wd_lines_tb_max', 'Set the N*WD lines maximum (0-10 WD)')
         self.n_wd_lines_tb_max.setValidator(QDoubleValidator(0, 20, 2))
-        n_wd_lines_lbl_int = Label('Interval:', width=50, alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        n_wd_lines_lbl_int = Label('Interval:', width=50, alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
         self.n_wd_lines_tb_int = LineEdit('1', 40, 20, 'n_wd_lines_tb_int', 'Set the N*WD lines interval (0.5-5 WD)')
         self.n_wd_lines_tb_int.setValidator(QDoubleValidator(0.5, 5, 2))
         n_wd_lines_layout = BoxLayout([n_wd_lines_lbl_max, self.n_wd_lines_tb_max,
                                        n_wd_lines_lbl_int, self.n_wd_lines_tb_int], 'h')
-        self.n_wd_lines_gb = GroupBox('Show water depth multiple lines', n_wd_lines_layout, True, False, 'wd_lines_gb')
+        self.n_wd_lines_gb = GroupBox('N×WD lines', n_wd_lines_layout, True, False, 'wd_lines_gb')
         self.n_wd_lines_gb.setToolTip('Plot water depth multiple (N*WD) lines.\n\n'
                                       'Specify a custom maximum (0-10 WD) and interval (0.5-5 WD).')
 
-        # add check boxes to show archive data, grid lines, WD-multiple lines
-        self.show_ref_fil_chk = CheckBox('Show reference/filter text', False, 'show_ref_fil_chk',
+        # Overlay toggles (angle / N×WD lines stay as checkable groupboxes)
+        self.show_ref_fil_chk = CheckBox('Reference / filter text', False, 'show_ref_fil_chk',
                                          'Show text box with sounding reference and filter information')
-        self.show_spec_legend_chk = CheckBox('Show spec. curve legend', False, 'show_spec_legend_chk',
+        self.show_spec_legend_chk = CheckBox('Spec. curve legend', False, 'show_spec_legend_chk',
                                              'Show legend with unique colors for each specification curve')
-        self.grid_lines_toggle_chk = CheckBox('Show grid lines', True, 'show_grid_chk', 'Show grid lines')
-        self.colorbar_chk = CheckBox('Show colorbar/legend', True, 'show_colorbar_chk',
+        self.grid_lines_toggle_chk = CheckBox('Grid lines', True, 'show_grid_chk', 'Show grid lines')
+        self.colorbar_chk = CheckBox('Colorbar / legend', True, 'show_colorbar_chk',
                                      'Enable colorbar or legend to follow the selected color mode.\n\n'
                                      'By default, the colorbar/legend follows the color mode of the last '
                                      'dataset added to the plot.  Typically, new data are plotted last (on '
@@ -2643,18 +2686,32 @@ class MainWindow(QtWidgets.QMainWindow):
                                         'Note the order of plotting can be reversed by the user, e.g., to '
                                         'plot archive data on top.')
 
-        self.spec_chk = CheckBox('Show specification lines', False, 'show_spec_chk',
+        self.spec_chk = CheckBox('Specification lines', False, 'show_spec_chk',
                                  'IN DEVELOPMENT: Load a text file with theoretical swath coverage performance')
 
-        self.show_hist_chk = CheckBox('Show histogram of soundings', False, 'show_hist_chk',
+        self.show_hist_chk = CheckBox('Histogram', False, 'show_hist_chk',
                                       'Show the distribution of soundings on the swath coverage plot.')
-        self.match_data_cmodes_chk = CheckBox('Apply color modes to data plots', True, 'match_data_cmodes_chk',
+        self.match_data_cmodes_chk = CheckBox('Apply color modes', True, 'match_data_cmodes_chk',
                                               'Apply the chosen color modes for new / archive data to the data rate '
                                               'and ping interval plots.  Uncheck to use solid colors for data plots; '
                                               'the most recent solid colors will be used for new / archive data plots')
 
         self.show_coverage_trend_chk = CheckBox('Show Coverage Trend', False, 'show_cov_trend_chk',
                                                 'When checked, display the coverage trend points on the depth plot.')
+
+        overlay_chk_layout = BoxLayout(
+            [self.show_ref_fil_chk, self.grid_lines_toggle_chk, self.colorbar_chk,
+             self.show_hist_chk, self.spec_chk, self.show_spec_legend_chk],
+            'v')
+        overlays_gb = GroupBox(
+            'Overlays',
+            BoxLayout([overlay_chk_layout, self.angle_lines_gb, self.n_wd_lines_gb], 'v'),
+            False, False, 'overlays_gb')
+
+        data_rate_gb = GroupBox(
+            'Data Rate / Timing',
+            BoxLayout([self.match_data_cmodes_chk, data_rate_cmap_layout], 'v'),
+            False, False, 'data_rate_gb')
 
         self.lasso_remove_btn = PushButton(
             'Lasso Remove', 120, 20, 'lasso_remove_btn',
@@ -2683,12 +2740,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         lasso_btn_layout = BoxLayout([self.lasso_remove_btn, self.lasso_clear_btn, self.lasso_undo_btn], 'v')
         self.lasso_gb = GroupBox('Lasso Remove', lasso_btn_layout, False, False, 'lasso_gb')
-
-        toggle_chk_layout = BoxLayout([self.show_ref_fil_chk, self.show_spec_legend_chk, self.grid_lines_toggle_chk, self.colorbar_chk,
-                                       self.spec_chk, self.show_hist_chk,
-                                       self.match_data_cmodes_chk, self.show_coverage_trend_chk], 'v')
-
-        toggle_chk_gb = GroupBox('Other options', toggle_chk_layout, False, False, 'other_options_gb')
 
         # Plotting and analysis group
         analysis_btn_row = QtWidgets.QHBoxLayout()
@@ -2719,8 +2770,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # set up tab 1: plot options
         self.tab1 = QtWidgets.QWidget()
-        self.tab1_layout = BoxLayout([self.custom_info_gb, self.depth_ref_gb, cmode_layout, pt_param_gb, self.plot_lim_gb,
-                                      self.angle_lines_gb, self.n_wd_lines_gb, toggle_chk_gb], 'v')
+        self.tab1_layout = BoxLayout(
+            [self.custom_info_gb, data_layers_gb, pt_param_gb, color_scale_gb,
+             self.plot_lim_gb, overlays_gb, data_rate_gb],
+            'v')
         self.tab1_layout.addStretch()
         self.tab1.setLayout(self.tab1_layout)
 
@@ -2733,40 +2786,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # set up tab 3: coverage trend table (Depth/Width per bin)
         self.trend_tab = QtWidgets.QWidget()
-        # Mirror the Plot tab "Show Coverage Trend" checkbox at the top of the Trend tab.
-        # Off by default, and synchronized both directions.
-        self.show_coverage_trend_chk_trendtab = CheckBox(
-            'Show Coverage Trend', False, 'show_cov_trend_chk_trendtab',
-            'When checked, display the coverage trend points on the depth plot.'
-        )
-        self._sync_show_cov_trend_chk = False
-        def _set_plot_show_trend(checked):
-            if getattr(self, '_sync_show_cov_trend_chk', False):
-                return
-            try:
-                self._sync_show_cov_trend_chk = True
-                if hasattr(self, 'show_coverage_trend_chk'):
-                    self.show_coverage_trend_chk.setChecked(checked)
-            finally:
-                self._sync_show_cov_trend_chk = False
-
-        def _set_trendtab_show_trend(checked):
-            if not hasattr(self, 'show_coverage_trend_chk_trendtab'):
-                return
-            if self.show_coverage_trend_chk_trendtab.isChecked() == checked:
-                return
-            # prevent recursion
-            self.show_coverage_trend_chk_trendtab.blockSignals(True)
-            self.show_coverage_trend_chk_trendtab.setChecked(checked)
-            self.show_coverage_trend_chk_trendtab.blockSignals(False)
-
-        # Trend-tab checkbox drives Plot-tab checkbox (which also controls plotting behavior)
-        self.show_coverage_trend_chk_trendtab.toggled.connect(_set_plot_show_trend)
-        # Plot-tab checkbox mirrors back to Trend-tab checkbox
-        if hasattr(self, 'show_coverage_trend_chk'):
-            self.show_coverage_trend_chk.toggled.connect(_set_trendtab_show_trend)
-            # initialize to current plot-tab state
-            self.show_coverage_trend_chk_trendtab.setChecked(self.show_coverage_trend_chk.isChecked())
 
         # Digitize trend button: lets user click port/stbd points on the plot
         self.digitize_trend_btn = PushButton(
@@ -2861,8 +2880,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Explicit grid color so lines are visible (medium gray)
         self.trend_table.setStyleSheet('QTableWidget { gridline-color: #888888; }')
         trend_tab_layout = QtWidgets.QVBoxLayout()
-        # Put the mirrored checkbox at the top of the Trend tab
-        trend_tab_layout.addWidget(self.show_coverage_trend_chk_trendtab, 0)
+        trend_tab_layout.addWidget(self.show_coverage_trend_chk, 0)
         trend_tab_layout.addWidget(calc_groupbox, 0)
         trend_tab_layout.addWidget(self.digitize_trend_btn, 0)
         trend_tab_layout.addWidget(edit_width_gb, 0)

@@ -108,7 +108,7 @@ python swath_coverage_plotter.py
 
 **Method 2: Windows Executable**
 ```
-Swath_Coverage_Plotter_v2026.27.exe
+Swath_Coverage_Plotter_v2026.29.exe
 ```
 Executables are named `Swath_Coverage_Plotter_v` + version from the code.
 
@@ -124,7 +124,7 @@ Executables are named `Swath_Coverage_Plotter_v` + version from the code.
    - **Convert to Archive PKL**: create an archive PKL; auto-calculates coverage first if needed
 5. Optional archive from loaded Swath PKL:
    - **Swath PKL tab → Convert to Archive PKL** converts loaded Swath PKL data to a single archive (prompts for parent directory and archive basename)
-6. Configure plot settings on the **Plot** tab (colors, limits, point style, etc.)
+6. Configure plot settings on the **Plot** tab (title, data layers, colors, overlays, etc.)
 7. Apply filters on the **Filter** tab as needed (edit values first, then enable filters; press **Enter** in each field to commit)
 8. Explore plots across the center-panel tabs (some tabs are hidden or blank depending on data source; see GUI Layout)
 9. Use the **Trend** tab to calculate or digitize a coverage trend and export it
@@ -177,16 +177,20 @@ The **Speed** tab uses the same figure layout/dimensions as the Depth plot (with
 ### Right Panel — Controls (3 tabs, 300 px wide)
 
 #### Plot Tab
-- Custom system information (model, ship name, cruise) — required description for **Export Analysis**
-- Depth reference (Waterline / Origin / TX Array / Raw Data)
-- Point style (color mode, single color, opacity, point size)
-- **Scale colormap to** (All data | Filtered data | Fixed limits | Custom Plot) with Min/Max color-limit fields for **Fixed limits**
-- **Use Custom Plot Limits** (depth min/max, swath width, data rate, ping interval): limit boxes auto-fill from loaded data; values apply on **Enter**
-- Swath angle reference lines (labels near 90% along each ray; semi-transparent white label backgrounds)
-- Water depth multiple lines (same label placement/background styling)
-- Other options: grid lines, colorbar/legend (semi-transparent white mask behind discrete legends and continuous colorbars), spec lines, histogram, **Show Coverage Trend**
+Controls are grouped by task, from top to bottom:
+
+- **Plot title** (checkable): model, ship name, and description, each with a **Show** checkbox for the plot title. A description is required for **Export Analysis**.
+- **Data layers**: depth reference (Waterline / Origin / TX Array / Raw); show swath / archive data; color-by-data vs single color; **Plot on top**
+- **Point style**: point size and opacity
+- **Color scale**: **Scale colormap to** (All data | Filtered data | Fixed limits | Custom Plot); Min/Max color-limit fields apply when **Fixed limits** is selected
+- **Axis limits** (checkable, off by default): depth min/max, swath width, data rate, and ping interval. Limit boxes auto-fill from loaded data; values apply on **Enter**
+- **Overlays**: grid lines, colorbar/legend (semi-transparent white mask behind discrete legends and continuous colorbars), histogram, specification lines and spec-curve legend, reference/filter text; checkable **Angle lines** and **N×WD lines** (labels near 90% along each ray; semi-transparent white label backgrounds)
+- **Data Rate / Timing**: apply color modes to Data Rate / Timing plots; Data Rate colormap (enabled when color modes are applied)
+
+**Show Coverage Trend** is on the **Trend** tab only.
 
 #### Filter Tab
+- **Lasso Remove**: draw a freehand region on the Depth plot to exclude soundings; **Clear Lasso Exclusions** / **Undo Lasso**
 - **Angle** filter (on by default): Min/Max degrees
 - **Depth (swath/archive)** filter (on): separate ranges for new and archive data
 - **Width (swath/archive)** filter (off by default): Min/Max width in meters
@@ -200,14 +204,14 @@ The **Speed** tab uses the same figure layout/dimensions as the Depth plot (with
 
 Checkable filter/limit groupboxes control whether a filter is **applied**; Min/Max fields stay **editable even when a filter is off** (dimmed styling). Toggling a filter on or off triggers a debounced plot refresh; changing a numeric field requires **Enter** to commit and refresh.
 
-Depth and width filters are independent from **Use Custom Plot Limits**. Enabling or editing either filter does not enable or modify custom plot limits.
+Depth and width filters are independent from **Axis limits**. Enabling or editing either filter does not enable or modify axis limits.
 
 ---
 
 ## Parameter Fields and Plot Refresh
 
 ### Enter to commit
-Most numeric line-edit fields (filters, custom plot limits, ship/cruise when custom info is used, etc.) do **not** apply while you type. Press **Enter** in a field to commit that value and refresh the plot.
+Most numeric line-edit fields (filters, axis limits, ship/cruise when Plot title is used, etc.) do **not** apply while you type. Press **Enter** in a field to commit that value and refresh the plot.
 
 ### Uncommitted (draft) values
 If the text in a field differs from the last committed value, the field shows an **amber/orange border** and tooltip *Press Enter to apply (uncommitted change)*. The plot continues to use the last committed value until you press Enter.
@@ -215,18 +219,18 @@ If the text in a field differs from the last committed value, the field shows an
 ### Filters off vs. on
 You can set Min/Max values while a filter groupbox is **unchecked** (inactive/dimmed appearance), then check the box to enable the filter without retyping. Checking or unchecking a filter schedules a plot refresh (about 5 seconds after the last change, combined with other control changes).
 
-### Colormap scaling vs. custom plot limits
+### Colormap scaling vs. axis limits
 | **Scale colormap to** | Uses |
 |---|---|
 | All data | Min/max of plotted soundings |
 | Filtered data | Active depth or backscatter filter limits |
-| Fixed limits | **Point style** Min/Max color fields (enabled styling when selected) |
-| Custom Plot | **Use Custom Plot Limits** depth Min/Max (`min_z_tb` / `max_z_tb`) |
+| Fixed limits | **Color scale** Min/Max fields (enabled styling when selected) |
+| Custom Plot | **Axis limits** depth Min/Max |
 
-Custom plot **depth** and **swath width** boxes are filled from the data extent after load (not hardcoded defaults). They are updated automatically as data changes unless you override them with committed custom values.
+**Axis limits** depth and swath-width boxes are filled from the data extent after load (not hardcoded defaults). They are updated automatically as data changes unless you override them with committed custom values.
 
 #### Trend Tab
-- **Show Coverage Trend** checkbox (mirrors the Plot tab checkbox, bidirectionally synced)
+- **Show Coverage Trend** checkbox (Trend tab only)
 - *Calculate* groupbox:
   - **Calculate Coverage Trend** button
   - **Source** pulldown (Swath / Archive)
@@ -337,7 +341,7 @@ build_swath_coverage_exe.bat
 build_kmall_exe.bat
 ```
 
-Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.27.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
+Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.29.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
 
 For **GSF support in the plotter executable**, place `mbtoolkit/` or `mbtoolkit_gsf/` (with `readers/base/pygsf.py`) next to `SwathCoveragePlotter.spec` before building. The build log reports whether mbtoolkit was included. Without it, the exe still builds but disables `.gsf` handling at runtime.
 
@@ -516,6 +520,7 @@ If an older `.swathcov.idx` file cannot be loaded (for example, because it was p
 ## Version History
 
 ### Swath Coverage Plotter
+- **v2026.29**: Plot tab regrouped by task (**Plot title**, **Data layers**, **Point style**, **Color scale**, **Axis limits**, **Overlays**, **Data Rate / Timing**); **Show Coverage Trend** lives on the Trend tab only
 - **v2026.27**: Startup opens on **About This Program**; switches to **Depth** after **Calculate Coverage** or **Import Analysis Group**; semi-transparent masks behind plot legends/colorbars and behind swath-angle / water-depth-multiple labels
 - **v2026.26**: **Speed** plot tab (width vs depth colored by vessel SOG in knots) for KMALL/ALL only — hidden for GSF-only and mixed GSF + KMALL/ALL; **Export Analysis** includes Speed only when that plot was generated, at the same dimensions as Depth; **Speed (knots)** Filter tab control (off by default, Min 0 / Max 14); speed from `.kmall` `#SPO` / `.all` Position SOG
 - **v2026.24**: Fixed archive PKL auto-display after **Add Archive PKL** / **Add Directory** (plot refresh now runs when **Archive data** is auto-enabled); archive directory add routed through shared `load_archive_files` helper
