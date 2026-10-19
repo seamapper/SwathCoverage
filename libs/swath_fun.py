@@ -35,6 +35,8 @@ _KMALL_SOUNDING_STRUCT = struct.Struct(_KMALL_SOUNDING_FORMAT)
 _KMALL_SOUNDING_SIZE = _KMALL_SOUNDING_STRUCT.size
 _KMALL_SOUNDING_DET_TYPE_OFFSET = 3
 _KMALL_SOUNDING_DET_METHOD_OFFSET = 4
+# Packed MRZ sounding: 18 floats start after 1H8B1H6f2H; z is float 14, y is float 15 (+Y stbd).
+_KMALL_SOUNDING_Y_OFFSET = struct.calcsize('=1H8B1H6f2H') + 15 * 4
 
 
 def kmall_sounding_valid_mask(det_types, det_methods=None):
@@ -67,6 +69,19 @@ def outermost_valid_indices(valid):
 	if idx.size == 0:
 		return None, None
 	return int(idx[0]), int(idx[-1])
+
+
+def outermost_valid_by_across(valid, y):
+	"""Port/stbd indices of valid soundings with min/max across-track y (+Y starboard)."""
+	valid = np.asarray(valid, dtype=bool)
+	y = np.asarray(y, dtype=float)
+	if valid.size == 0 or y.size != valid.size:
+		return None, None
+	idx = np.flatnonzero(valid & np.isfinite(y))
+	if idx.size == 0:
+		return None, None
+	y_ok = y[idx]
+	return int(idx[int(np.argmin(y_ok))]), int(idx[int(np.argmax(y_ok))])
 
 
 _KMALL_INDEX_SUFFIX = '.swathcov.idx'
@@ -1145,11 +1160,16 @@ class kmall_data(kmall):
 			det_types = sounding_u8[:, _KMALL_SOUNDING_DET_TYPE_OFFSET]
 			det_methods = sounding_u8[:, _KMALL_SOUNDING_DET_METHOD_OFFSET]
 			valid = kmall_sounding_valid_mask(det_types, det_methods)
-			idx_port, idx_stbd = outermost_valid_indices(valid)
+			y_dtype = np.dtype({
+				'names': ['y'],
+				'formats': ['<f4'],
+				'offsets': [_KMALL_SOUNDING_Y_OFFSET],
+				'itemsize': _KMALL_SOUNDING_SIZE,
+			})
+			y_all = np.frombuffer(chunk, dtype=y_dtype, count=num_soundings)['y']
+			idx_port, idx_stbd = outermost_valid_by_across(valid, y_all)
 			if idx_port is None:
 				parsed['sounding'] = self._empty_sounding_dict()
-			elif idx_port == idx_stbd:
-				parsed['sounding'] = self._unpack_soundings_bulk(chunk, (idx_port,))
 			else:
 				parsed['sounding'] = self._unpack_soundings_bulk(chunk, (idx_port, idx_stbd))
 		else:

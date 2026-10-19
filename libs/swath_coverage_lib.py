@@ -2734,19 +2734,16 @@ def _finish_calc_coverage(self, parse_result, params_only, operation_name, num_n
         else:
             update_log(self, f"Processing {len(data_new)} parsed files...")
             self.data_new = interpretMode(self, data_new, print_updates=self.print_updates)
-            det_new = sortDetectionsCoverage(self, data_new, print_updates=self.print_updates, params_only=params_only)
+            det_new = sortDetectionsCoverage(
+                self, data_new, print_updates=self.print_updates, params_only=params_only)
 
         if det_new.get('fname'):
             clear_lasso_exclusions(self)
-            if not self.det.get('fname'):
-                self.det = det_new
-                update_log(self, f"Created new detection dictionary with {len(det_new['fname'])} soundings")
+            created = _install_coverage_det(self, det_new)
+            n_plot = len(self.det.get('fname', []))
+            if created:
+                update_log(self, f"Created new detection dictionary with {n_plot} soundings")
             else:
-                n_old = len(self.det.get('fname', []))
-                for key, value in det_new.items():
-                    if key not in self.det:
-                        self.det[key] = [np.nan] * n_old
-                    self.det[key].extend(value)
                 update_log(self, "Appended new data to existing detection dictionary")
         elif num_new_files > 0:
             update_log(self, f"No sounding data parsed from {num_new_files} file(s); detection dictionary unchanged.")
@@ -2826,7 +2823,7 @@ def calc_coverage(self, params_only=False):
         update_log(self, f"=== STARTING: {operation_name} ===")
 
     try:
-        fnames_det = list(set(self.det['fname']))  # make list of unique filenames already in det dict
+        fnames_det = list(set(self.det['fname']))  # unique filenames already in det dict
 
     except:
         fnames_det = []  # self.det has not been created yet
@@ -3013,8 +3010,144 @@ def _bs_color_values(bs_all):
     return rounded
 
 
+def _kmall_record_at_index(container, ping_idx):
+    """One ping's fields from a list of dicts or a columnar dict of lists."""
+    if container is None:
+        return {}
+    if isinstance(container, dict):
+        sample = next(iter(container.values()), None)
+        if isinstance(sample, (list, tuple, np.ndarray)):
+            rec = {}
+            for k, v in container.items():
+                if isinstance(v, (list, tuple, np.ndarray)) and ping_idx < len(v):
+                    rec[k] = v[ping_idx]
+            return rec
+        return dict(container) if ping_idx == 0 else {}
+    try:
+        rec = container[ping_idx]
+    except (IndexError, KeyError, TypeError):
+        return {}
+    if isinstance(rec, dict):
+        return rec
+    try:
+        return dict(rec)
+    except (TypeError, ValueError):
+        return {}
+
+
+def _kmall_cmn_record(data_f, ping_idx):
+    """Return KMALL cmnPart fields for one MRZ, or {} if unavailable."""
+    rec = _kmall_record_at_index(data_f.get('cmnPart'), ping_idx)
+    if rec.get('pingCnt') is not None:
+        return rec
+    rec2 = _kmall_record_at_index(data_f.get('RTP'), ping_idx)
+    if rec2.get('pingCnt') is not None:
+        return rec2
+    return rec
+
+
+def _kmall_mrz_swath_groups(data_f):
+    """Group MRZ records that form one across-track swath.
+
+    Same pingCnt and swathAlongPosition are one swath (both dual-head fans).
+    Dual-swath along-track fans stay separate so EM712/EM124 plots are unchanged.
+    """
+    n = len(data_f.get('XYZ') or [])
+    groups = []
+    p = 0
+    while p < n:
+        rec = _kmall_cmn_record(data_f, p)
+        cnt = rec.get('pingCnt')
+        if cnt is None:
+            groups.append([p])
+            p += 1
+            continue
+        q = p + 1
+        while q < n and _kmall_cmn_record(data_f, q).get('pingCnt') == cnt:
+            q += 1
+        by_along = {}
+        for i in range(p, q):
+            along = _kmall_cmn_record(data_f, i).get('swathAlongPosition', 0)
+            by_along.setdefault(along, []).append(i)
+        for along in sorted(by_along, key=lambda a: (a is None, a)):
+            groups.append(by_along[along])
+        p = q
+    return groups
+
+
+def _vessel_across_angle_deg(y, z):
+    """Angle from nadir in the YZ plane (deg); +Y stbd, +Z down."""
+    try:
+        y = float(y)
+        z = float(z)
+    except (TypeError, ValueError):
+        return 0.0
+    if not np.isfinite(y) or not np.isfinite(z) or z == 0.0:
+        if np.isfinite(y) and y != 0.0:
+            return 90.0 if y > 0.0 else -90.0
+        return 0.0
+    return float(np.degrees(np.arctan2(y, z)))
+
+
+def _kmall_merged_outer_soundings(data_f, grp, across_key, depth_key, bs_key, bs_scale):
+    """Port/stbd outers among valid soundings in an MRZ group, by min/max across-track y."""
+    records = []
+    for p in grp:
+        xyz = data_f['XYZ'][p]
+        det_int = xyz.get('detectionType') or []
+        if not det_int:
+            continue
+        valid = kmall_sounding_valid_mask(det_int, xyz.get('detectionMethod'))
+        y = np.asarray(xyz.get(across_key, []), dtype=float)
+        z = np.asarray(xyz.get(depth_key, []), dtype=float)
+        n = min(len(valid), y.size, z.size)
+        if n == 0:
+            continue
+        keep = np.asarray(valid[:n], dtype=bool) & np.isfinite(y[:n]) & np.isfinite(z[:n])
+        for li in np.flatnonzero(keep):
+            records.append((p, int(li), float(y[li]), float(z[li])))
+    if not records:
+        return None
+    ys = np.asarray([r[2] for r in records], dtype=float)
+    i_port = int(np.argmin(ys))
+    i_stbd = int(np.argmax(ys))
+    p_port, i_p, y_port, z_port = records[i_port]
+    p_stbd, i_s, y_stbd, z_stbd = records[i_stbd]
+    xyz_port = data_f['XYZ'][p_port]
+    xyz_stbd = data_f['XYZ'][p_stbd]
+    return {
+        'y_port': y_port,
+        'y_stbd': y_stbd,
+        'z_port': z_port,
+        'z_stbd': z_stbd,
+        'bs_port': _sounding_bs_value(xyz_port, i_p, bs_key, 'reflectivity2_dB', bs_scale),
+        'bs_stbd': _sounding_bs_value(xyz_stbd, i_s, bs_key, 'reflectivity2_dB', bs_scale),
+        'rx_angle_port': _vessel_across_angle_deg(y_port, z_port),
+        'rx_angle_stbd': _vessel_across_angle_deg(y_stbd, z_stbd),
+    }
+
+
+def _install_coverage_det(self, det_new):
+    """Put sorted coverage into self.det. Returns True if this created a new dict."""
+    if not det_new or not det_new.get('fname'):
+        return False
+    if not getattr(self, 'det', None) or not self.det.get('fname'):
+        self.det = det_new
+        return True
+    n_old = len(self.det.get('fname', []))
+    for key, value in det_new.items():
+        if key not in self.det:
+            self.det[key] = [np.nan] * n_old
+        if isinstance(value, list):
+            self.det[key].extend(value)
+        else:
+            self.det[key] = value
+    return False
+
+
 def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
     # sort through .all and .kmall data dict and pull out outermost valid soundings, BS, and modes for each ping
+    # KMALL: group MRZs that share pingCnt+along-track swath and keep min/max y (combined dual-head envelope).
     det_key_list = ['fname', 'model', 'datetime', 'date', 'time', 'sn',
                     'y_port', 'y_stbd', 'z_port', 'z_stbd', 'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd',
                     'ping_mode', 'pulse_form', 'swath_mode', 'frequency', 'speed_kn',
@@ -3067,7 +3200,14 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
 
         # Debug print removed
 
-        for p in range(len(data[f]['XYZ'])):  # loop through each ping
+        n_xyz = len(data[f]['XYZ'])
+        if ftype == 'kmall' and not params_only:
+            ping_groups = _kmall_mrz_swath_groups(data[f])
+        else:
+            ping_groups = [[i] for i in range(n_xyz)]
+
+        for grp in ping_groups:
+            p = grp[0]
             # print('in sortDetectionsCoverage, working on ping', p)
 
             # det['fname'].append(data[f]['fname'].rsplit('/')[-1])  # store fname for each swath
@@ -3080,33 +3220,44 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                     # det[k].append(np.nan)  # NaN breaks plotting/colorscale steps later...
 
             else:  # sort port and stbd data
-                xyz_ping = data[f]['XYZ'][p]
-                det_int = xyz_ping.get(det_int_key) or []
-                if not det_int:
-                    continue
                 # Outermost valid detections: .all/.gsf RX_DET_INFO < 128;
                 # KMALL detectionType == 0 (normal) and detectionMethod > 0 (amp/phase).
+                # KMALL outers are min/max y in the pingCnt+along-track group (combined dual-head).
                 if ftype == 'kmall':
-                    valid = kmall_sounding_valid_mask(det_int, xyz_ping.get('detectionMethod'))
+                    outer = _kmall_merged_outer_soundings(
+                        data[f], grp, across_key, depth_key, bs_key, bs_scale)
+                    if outer is None:
+                        continue
+                    det['fname'].append(data[f]['fname'].rsplit('/')[-1])
+                    det['y_port'].append(outer['y_port'])
+                    det['y_stbd'].append(outer['y_stbd'])
+                    det['z_port'].append(outer['z_port'])
+                    det['z_stbd'].append(outer['z_stbd'])
+                    det['bs_port'].append(outer['bs_port'])
+                    det['bs_stbd'].append(outer['bs_stbd'])
+                    det['rx_angle_port'].append(outer['rx_angle_port'])
+                    det['rx_angle_stbd'].append(outer['rx_angle_stbd'])
                 else:
+                    xyz_ping = data[f]['XYZ'][p]
+                    det_int = xyz_ping.get(det_int_key) or []
+                    if not det_int:
+                        continue
                     valid = np.asarray(det_int) <= det_int_threshold
-                idx_port, idx_stbd = outermost_valid_indices(valid)
-                if idx_port is None:
-                    continue
+                    idx_port, idx_stbd = outermost_valid_indices(valid)
+                    if idx_port is None:
+                        continue
 
-                # append swath data from appropriate keys/values in data dicts
-                det['fname'].append(data[f]['fname'].rsplit('/')[-1])  # store fname for each swath
-                det['y_port'].append(data[f]['XYZ'][p][across_key][idx_port])
-                det['y_stbd'].append(data[f]['XYZ'][p][across_key][idx_stbd])
-                det['z_port'].append(data[f]['XYZ'][p][depth_key][idx_port])
-                det['z_stbd'].append(data[f]['XYZ'][p][depth_key][idx_stbd])
-                kmall_bs_fallback = 'reflectivity2_dB' if ftype == 'kmall' else None
-                det['bs_port'].append(_sounding_bs_value(
-                    xyz_ping, idx_port, bs_key, kmall_bs_fallback, bs_scale))
-                det['bs_stbd'].append(_sounding_bs_value(
-                    xyz_ping, idx_stbd, bs_key, kmall_bs_fallback, bs_scale))
-                det['rx_angle_port'].append(data[f]['XYZ'][p][angle_key][idx_port])
-                det['rx_angle_stbd'].append(data[f]['XYZ'][p][angle_key][idx_stbd])
+                    det['fname'].append(data[f]['fname'].rsplit('/')[-1])  # store fname for each swath
+                    det['y_port'].append(data[f]['XYZ'][p][across_key][idx_port])
+                    det['y_stbd'].append(data[f]['XYZ'][p][across_key][idx_stbd])
+                    det['z_port'].append(data[f]['XYZ'][p][depth_key][idx_port])
+                    det['z_stbd'].append(data[f]['XYZ'][p][depth_key][idx_stbd])
+                    det['bs_port'].append(_sounding_bs_value(
+                        xyz_ping, idx_port, bs_key, None, bs_scale))
+                    det['bs_stbd'].append(_sounding_bs_value(
+                        xyz_ping, idx_stbd, bs_key, None, bs_scale))
+                    det['rx_angle_port'].append(data[f]['XYZ'][p][angle_key][idx_port])
+                    det['rx_angle_stbd'].append(data[f]['XYZ'][p][angle_key][idx_stbd])
 
             # store remaining system, mode, and install/runtime parameter info
             try:
@@ -7518,14 +7669,14 @@ def build_param_table_rows(self, include_initial=False):
     return rows
 
 def sort_det_time(self):  # sort detections by time (after new files are added)
-    if not self.det.get('fname'):
+    if not self.det.get('fname') or not self.det.get('datetime'):
         return
 
     datetime_orig = deepcopy(self.det['datetime'])
+    n = len(datetime_orig)
     for k, v in self.det.items():
-        # print('...sorting ', k)
-        # self.det[k] = [x for _, x in sorted(zip(self.det['datetime'], self.det[k]))]  #potentially not sorting properly after sorting the 'datetime' field!
-        self.det[k] = [x for _, x in sorted(zip(datetime_orig, self.det[k]))]
+        if isinstance(v, list) and len(v) == n:
+            self.det[k] = [x for _, x in sorted(zip(datetime_orig, v))]
 
     print('done sorting detection times')
 
@@ -9767,21 +9918,9 @@ def _load_pickle_files_as_swath(self, pickle_files):
         # Process the loaded data and plot
         if self.data_new:
             # Sort detections and plot
-            det_new = sortDetectionsCoverage(self, self.data_new, print_updates=self.print_updates, params_only=False)
-            
-            # Merge with existing detections
-            if not self.det:
-                self.det = det_new
-            else:
-                # Merge detection dictionaries
-                for key in det_new:
-                    if key in self.det:
-                        if isinstance(self.det[key], list):
-                            self.det[key].extend(det_new[key])
-                        else:
-                            self.det[key] = det_new[key]
-                    else:
-                        self.det[key] = det_new[key]
+            det_new = sortDetectionsCoverage(
+                self, self.data_new, print_updates=self.print_updates, params_only=False)
+            _install_coverage_det(self, det_new)
             
             # Update fnames_plotted_cov
             self.fnames_plotted_cov.extend([os.path.basename(f) for f in pickle_files])
@@ -10206,7 +10345,6 @@ def load_swath_pkl(self):
                     # Sort detections to extract swath mode and other required fields
                     update_log(self, "Extracting detection data and swath mode information...")
                     clear_lasso_exclusions(self)
-                    self.det = sortDetectionsCoverage(self, data_list, print_updates=self.print_updates)
                     
                     # Add missing detection fields to loaded pickle files for backward compatibility
                     for f in range(len(self.data_new)):
@@ -10273,19 +10411,13 @@ def load_swath_pkl(self):
                             }
                     
                     # Sort detections
-                    det_new = sortDetectionsCoverage(self, self.data_new, print_updates=self.print_updates, params_only=False)
-                    
-                    # Merge with existing detection dictionary
-                    if len(self.det) == 0:
-                        self.det = det_new
-                        update_log(self, f"Created new detection dictionary with {len(det_new)} keys")
+                    det_new = sortDetectionsCoverage(
+                        self, self.data_new, print_updates=self.print_updates, params_only=False)
+                    created = _install_coverage_det(self, det_new)
+                    if created:
+                        update_log(self, f"Created new detection dictionary with {len(self.det)} keys")
                     else:
-                        for key, value in det_new.items():
-                            if key in self.det:
-                                self.det[key].extend(value)
-                            else:
-                                self.det[key] = value
-                        update_log(self, f"Appended new data to existing detection dictionary")
+                        update_log(self, "Appended new data to existing detection dictionary")
                     
                     # Update system information
                     update_log(self, "Updating system information from parsed data...")

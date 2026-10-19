@@ -26,7 +26,7 @@ Key Features:
 - Interactive data exploration tools
 """
 # Version tracking for the application
-__version__ = "2026.28" 
+__version__ = "2026.29" 
 
 # BSD-3-Clause License
 #
@@ -508,7 +508,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for chk in chk_map:
             # lambda needs _ for chk
             chk.stateChanged.connect(lambda _, sender=chk.objectName(): self._schedule_filter_update(sender=sender))
-            
+
         for radio in radio_map:
             # lambda needs _ for radio
             radio.toggled.connect(lambda _, sender=radio.objectName(): self._schedule_filter_update(sender=sender))
@@ -3728,18 +3728,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
                 if det_new.get('fname'):
                     clear_lasso_exclusions(self)
-                
-                # Merge with existing detection dictionary
-                if len(self.det) == 0:
-                    self.det = det_new
-                    self.update_log(f"Created new detection dictionary with {len(det_new)} keys")
-                else:
-                    for key, value in det_new.items():
-                        if key in self.det:
-                            self.det[key].extend(value)
-                        else:
-                            self.det[key] = value
-                    self.update_log("Appended new data to existing detection dictionary")
+                    created = _install_coverage_det(self, det_new)
+                    if created:
+                        self.update_log(f"Created new detection dictionary with {len(self.det)} keys")
+                    else:
+                        self.update_log("Appended new data to existing detection dictionary")
                 
                 # Update system information
                 update_system_info(self, self.det, force_update=True)
