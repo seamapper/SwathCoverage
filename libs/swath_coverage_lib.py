@@ -57,6 +57,7 @@ import matplotlib.gridspec as gridspec
 from matplotlib import colors
 from matplotlib import colorbar
 from matplotlib import patches
+from matplotlib import transforms
 
 from scipy.interpolate import interp1d, UnivariateSpline
 from time import process_time
@@ -4352,6 +4353,64 @@ def _style_legend_or_colorbar_background(artist, alpha=0.85, parent_ax=None):
     except Exception:
         pass
 
+    # Translucent white box behind the whole colorbar (strip, tick labels and
+    # title), drawn on the parent axes just under the colorbar inset.
+    if parent_ax is not None and cax is not artist:
+        old = getattr(artist, '_swath_bg_patch', None)
+        if old is not None:
+            try:
+                old.remove()
+            except Exception:
+                pass
+        try:
+            box = _ColorbarBackgroundBox(cax, alpha=alpha, parent_ax=parent_ax)
+            parent_ax.add_artist(box)
+            artist._swath_bg_patch = box
+        except Exception:
+            pass
+
+
+class _ColorbarBackgroundBox(patches.FancyBboxPatch):
+    """Rounded translucent box that tracks a colorbar's full extent at draw time.
+
+    The bounds are recomputed from the colorbar axes' tight bbox on every draw,
+    so the box follows resizes and export figure sizes without draw callbacks.
+    """
+
+    def __init__(self, cax, alpha=0.85, pad_pt=3.0, parent_ax=None):
+        super().__init__((0, 0), 1, 1, boxstyle='round,pad=0,rounding_size=4',
+                         facecolor='white', edgecolor='none', alpha=float(alpha),
+                         transform=transforms.IdentityTransform(), clip_on=False,
+                         zorder=max(cax.get_zorder() - 0.01, 0))
+        self._cax = cax
+        self._parent_ax = parent_ax
+        self._pad_pt = float(pad_pt)
+
+    def draw(self, renderer):
+        cax = self._cax
+        if cax is None or cax.figure is None or not cax.get_visible():
+            return
+        try:
+            bb = cax.get_tightbbox(renderer)
+        except Exception:
+            return
+        if bb is None or not np.all(np.isfinite([bb.x0, bb.y0, bb.width, bb.height])):
+            return
+        pad = renderer.points_to_pixels(self._pad_pt)
+        x0, y0 = bb.x0 - pad, bb.y0 - pad
+        x1, y1 = bb.x1 + pad, bb.y1 + pad
+        # Stay inside the plot frame so the box never hides the axis lines
+        if self._parent_ax is not None:
+            inset = renderer.points_to_pixels(1.0)
+            pb = self._parent_ax.bbox
+            x0, y0 = max(x0, pb.x0 + inset), max(y0, pb.y0 + inset)
+            x1, y1 = min(x1, pb.x1 - inset), min(y1, pb.y1 - inset)
+            if x1 <= x0 or y1 <= y0:
+                return
+        self.set_bounds(x0, y0, x1 - x0, y1 - y0)
+        self.set_mutation_scale(renderer.points_to_pixels(1.0))
+        super().draw(renderer)
+
 
 def add_legend(self):
     # make legend or colorbar corresponding to clim (depth, backscatter) or cset (depth, swath, pulse mode)
@@ -5462,6 +5521,18 @@ def _apply_analysis_settings(self, payload):
         self.update_filter_widget_styling()
 
 
+def _has_loaded_sources(self):
+    """True if any source files, spec curves or parsed data are currently loaded."""
+    for list_name in ('file_list', 'swath_pkl_file_list', 'archive_file_list', 'spec_file_list'):
+        file_list = getattr(self, list_name, None)
+        if file_list is not None and file_list.count() > 0:
+            return True
+    for data_name in ('det', 'det_archive', 'data_new', 'spec'):
+        if getattr(self, data_name, None):
+            return True
+    return False
+
+
 def import_analysis_group(self):
     json_path, _ = QtWidgets.QFileDialog.getOpenFileName(
         self,
@@ -5484,16 +5555,18 @@ def import_analysis_group(self):
         QtWidgets.QMessageBox.warning(self, 'Invalid File', 'Selected JSON is not a valid analysis group export.')
         return
 
-    reply = QtWidgets.QMessageBox.question(
-        self,
-        'Replace Current Analysis?',
-        'Importing will clear currently loaded sources before loading the analysis group.\n\nContinue?',
-        QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-        QtWidgets.QMessageBox.StandardButton.No
-    )
-    if reply != QtWidgets.QMessageBox.StandardButton.Yes:
-        update_log(self, 'Analysis group import cancelled by user.')
-        return
+    # Only ask before replacing when something is actually loaded
+    if _has_loaded_sources(self):
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            'Replace Current Analysis?',
+            'Importing will clear currently loaded sources before loading the analysis group.\n\nContinue?',
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            update_log(self, 'Analysis group import cancelled by user.')
+            return
 
     # Clear existing loaded sources
     remove_cov_files(self, clear_all=True)

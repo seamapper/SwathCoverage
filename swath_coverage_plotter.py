@@ -416,7 +416,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.index_dir_tb.editingFinished.connect(self._on_index_dir_edited)
         self.save_all_plots_btn.clicked.connect(self.handle_save_all_plots)
         self.import_analysis_group_btn.clicked.connect(self.handle_import_analysis_group)
-        
+        self._connect_startup_guide_signals()
+
         # Color and appearance buttons
         self.new_data_color_btn.clicked.connect(lambda: update_solid_color(self, 'color'))
         self.archive_data_color_btn.clicked.connect(lambda: update_solid_color(self, 'color_arc'))
@@ -533,6 +534,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         for tb in tb_map:
             tb.returnPressed.connect(lambda tb=tb: self._on_filter_line_edit_return(tb))
+            tb.editingFinished.connect(lambda tb=tb: self._on_filter_line_edit_focus_out(tb))
             tb.textChanged.connect(lambda _text='', tb=tb: self._apply_line_edit_style(tb))
 
         # set up annotations on hovering
@@ -548,6 +550,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clim_cbox.activated.connect(lambda _: self.update_filter_widget_styling())
         self.match_data_cmodes_chk.stateChanged.connect(lambda _: self._update_data_rate_colormap_enabled())
         self.update_filter_widget_styling()
+
+    _GUIDE_BTN_STYLE = "QPushButton { color: #E67E00; font-weight: bold; }"
+
+    def _startup_guide_buttons(self):
+        """Buttons highlighted at startup to show the user where to begin."""
+        return [btn for btn in (getattr(self, 'add_file_btn', None),
+                                getattr(self, 'get_indir_btn', None),
+                                getattr(self, 'import_analysis_group_btn', None))
+                if btn is not None]
+
+    def _clear_startup_guide_highlight(self, *_args):
+        """Return the startup buttons to normal once any files or analysis are loaded."""
+        if not getattr(self, '_startup_guide_active', False):
+            return
+        self._startup_guide_active = False
+        for btn in self._startup_guide_buttons():
+            btn.setStyleSheet("")
+
+    def _connect_startup_guide_signals(self):
+        """Clear the startup highlight when any source list gets its first file."""
+        for name in ('file_list', 'swath_pkl_file_list', 'archive_file_list'):
+            file_list = getattr(self, name, None)
+            if file_list is not None:
+                file_list.model().rowsInserted.connect(self._clear_startup_guide_highlight)
 
     _LINEEDIT_ACTIVE_STYLE = """
         QLineEdit {
@@ -597,7 +623,7 @@ class MainWindow(QtWidgets.QMainWindow):
             border: 2px dashed #d08020;
         }
     """
-    _LINEEDIT_DRAFT_TOOLTIP = 'Press Enter to apply (uncommitted change)'
+    _LINEEDIT_DRAFT_TOOLTIP = 'Press Enter or move to another field to apply (uncommitted change)'
     _COMBO_ACTIVE_STYLE = """
         QComboBox {
             color: #e0e0e0;
@@ -740,18 +766,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._commit_line_edit_text(widget)
 
     def _sync_drafts_with_committed_plot_limits(self, drafts):
-        """Prevent auto-synced plot limit values from reverting to stale user drafts."""
-        if not drafts:
-            return
-        for name in self.PLOT_LIMIT_TEXTBOX_NAMES:
-            if name not in drafts:
-                continue
-            widget = self._filter_line_edits.get(name)
-            if widget is None:
-                continue
-            committed = self._filter_text_committed.get(name)
-            if committed is not None and widget.text() == committed:
-                drafts[name] = widget.text()
+        """Kept for refresh_plot compatibility.
+
+        drafts holds only fields with uncommitted typing (see
+        _apply_committed_filter_text), so they are always restored as typed; an
+        auto-updated plot limit never overwrites a value the user is still entering.
+        """
+        return
 
     def _sync_committed_filter_text_from_widgets(self):
         """Align committed filter text with widget display (e.g. after import)."""
@@ -768,8 +789,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if name in self.SYSTEM_INFO_LINEEDIT_NAMES:
                 continue
             committed = self._filter_text_committed.get(name, widget.text())
-            drafts[name] = widget.text()
-            if drafts[name] != committed:
+            if widget.text() != committed:  # only fields with uncommitted typing
+                drafts[name] = widget.text()
                 widget.blockSignals(True)
                 widget.setText(committed)
                 widget.blockSignals(False)
@@ -799,6 +820,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if tb.objectName() == 'max_export_count_tb':
             return  # only used when saving plots; no display refresh needed
         refresh_plot(self, sender=tb.objectName())
+
+    def _on_filter_line_edit_focus_out(self, tb):
+        """Apply a changed line-edit value when focus moves to another field.
+
+        editingFinished also fires on Enter; that case is left to returnPressed
+        (the field still has focus) so the plot is not refreshed twice.
+        """
+        if tb.hasFocus() or not self._is_line_edit_draft(tb):
+            return
+        # Switching to another program keeps this field as the window's focus
+        # widget; leave the draft alone so typing can continue on return.
+        if QtWidgets.QApplication.focusWidget() is tb:
+            return
+        self._on_filter_line_edit_return(tb)
 
     def _schedule_filter_update(self, sender=None, delay_ms=5000):
         """Debounce plot refreshes for checkboxes, comboboxes, and radio buttons.
@@ -1107,6 +1142,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.import_analysis_group_btn.setMinimumWidth(0)
         self.import_analysis_group_btn.setMaximumWidth(16777215)
         self.import_analysis_group_btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+
+        # First-run guidance: highlight the ways to start until any data is added
+        self._startup_guide_active = True
+        for guide_btn in self._startup_guide_buttons():
+            guide_btn.setStyleSheet(self._GUIDE_BTN_STYLE)
 
         # Swath PKL file management buttons
         self.remove_swath_pkl_btn = PushButton('Remove Selected', btnw, btnh, 'remove_swath_pkl_btn', 'Remove selected Swath PKL files')
@@ -1578,7 +1618,7 @@ class MainWindow(QtWidgets.QMainWindow):
             has_data = True
         
         if has_data:
-            self.save_all_plots_btn.setStyleSheet("QPushButton { color: #E67E00; font-weight: bold; }")
+            self.save_all_plots_btn.setStyleSheet(self._GUIDE_BTN_STYLE)
         else:
             self.save_all_plots_btn.setStyleSheet("")
 
@@ -3814,6 +3854,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def handle_import_analysis_group(self):
         import_analysis_group(self)
+        # Source lists usually clear the startup highlight; also cover imports
+        # that brought in data without adding list rows.
+        if getattr(self, 'det', None) or getattr(self, 'det_archive', None) or getattr(self, 'data_new', None):
+            self._clear_startup_guide_highlight()
 
 
     def _check_decimation_settings_changed(self):
