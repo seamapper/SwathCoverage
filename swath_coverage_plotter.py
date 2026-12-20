@@ -256,6 +256,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # Initialize default parameters
         self.rtp_angle_buffer_default = 0
         self.n_points_max_default = 50000
+        self.n_points_max_export_default = 150000  # max points per data set in saved/exported plots
+        self.export_point_limit = None  # export cap, set only while saving plots
         self.dec_fac_default = 1
         self.std_fig_width_inches = 12
         self.std_fig_height_inches = 12
@@ -462,7 +464,8 @@ class MainWindow(QtWidgets.QMainWindow):
                    self.show_model_chk,
                    self.show_ship_chk,
                    self.show_cruise_chk,
-                   self.show_coverage_trend_chk]
+                   self.show_coverage_trend_chk,
+                   self.keep_outer_soundings_chk]
         
         # add radio button connections for color mode changes
         radio_map = [self.new_data_color_by_type_radio,
@@ -484,6 +487,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.rtp_cov_buffer_tb,
                   self.max_count_tb,
                   self.dec_fac_tb,
+                  self.max_export_count_tb,
                   self.angle_lines_tb_max,
                   self.angle_lines_tb_int,
                   self.n_wd_lines_tb_max,
@@ -792,6 +796,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.custom_info_gb.setChecked(True)
                 self.custom_info_gb.blockSignals(False)
                 self.update_filter_widget_styling()
+        if tb.objectName() == 'max_export_count_tb':
+            return  # only used when saving plots; no display refresh needed
         refresh_plot(self, sender=tb.objectName())
 
     def _schedule_filter_update(self, sender=None, delay_ms=5000):
@@ -2598,15 +2604,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dec_fac_tb = LineEdit(str(self.dec_fac_default), 50, 20, 'dec_fac_tb', 'Set the custom decimation factor')
         self.dec_fac_tb.setValidator(QDoubleValidator(1, np.inf, 2))
         dec_fac_layout = BoxLayout([dec_fac_lbl, self.dec_fac_tb], 'h')
-        pt_count_layout = BoxLayout([max_count_layout, dec_fac_layout], 'v')
+        max_export_count_lbl = Label('Max exported plotted pts (0-inf):', width=140,
+                                     alignment=(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
+        self.max_export_count_tb = LineEdit(str(self.n_points_max_export_default), 50, 20, 'max_export_count_tb',
+                                            'Set the maximum number of plotted points for each data set in '
+                                            'saved/exported plots (the display uses Max plotted pts)')
+        self.max_export_count_tb.setValidator(QDoubleValidator(0, np.inf, 2))
+        max_export_count_layout = BoxLayout([max_export_count_lbl, self.max_export_count_tb], 'h')
+        self.keep_outer_soundings_chk = CheckBox('Always keep outmost soundings', True, 'keep_outer_soundings_chk',
+                                                 'When decimating, always keep the port-most and starboard-most '
+                                                 'soundings in each depth bin so the coverage edge is preserved; '
+                                                 'the remaining point budget is filled by even decimation.')
+        pt_count_layout = BoxLayout([max_count_layout, dec_fac_layout, max_export_count_layout,
+                                     self.keep_outer_soundings_chk], 'v')
         self.pt_count_gb = GroupBox('Limit plotted point count (plot faster)', pt_count_layout, True, True, 'pt_ct_gb')
         self.pt_count_gb.setToolTip('When checked, the display is limited to a total of '
                                    + str(self.n_points_max_default) + ' soundings by default (new and archive '
                                    'datasets separately).  Specify a custom maximum count and/or a custom '
                                    'decimation factor; the more aggressive of the two is used.\n\n'
                                    'Reduction is simple decimation after all user-defined filtering '
-                                   '(depth, angle, backscatter, etc.).  Non-integer decimation factors use '
-                                   'nearest-neighbor interpolation; soundings are not altered, just downsampled.\n\n'
+                                   '(depth, angle, backscatter, etc.); non-integer decimation factors are '
+                                   'applied exactly.  Soundings are not altered, just downsampled.\n\n'
+                                   'Saved/exported plots use Max exported plotted pts (default '
+                                   + str(self.n_points_max_export_default) + ') in place of Max plotted pts.\n\n'
+                                   'Always keep outmost soundings keeps the widest port/stbd soundings in each '
+                                   'depth bin so decimation does not trim the coverage edge.\n\n'
                                    'Uncheck this option to plot every filtered sounding (no 50,000-point cap).  '
                                    'Large sounding counts may significantly slow the plotting process.')
 
@@ -3807,6 +3829,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 current_settings['dec_fac'] = self.dec_fac_tb.text()
             if hasattr(self, 'n_points_max_default'):
                 current_settings['n_points_max_default'] = self.n_points_max_default
+            if hasattr(self, 'keep_outer_soundings_chk'):
+                current_settings['keep_outer'] = self.keep_outer_soundings_chk.isChecked()
+            current_settings['export_max_count'] = getattr(self, 'export_point_limit', None)
         
         # Also check PKL loading decimation settings
         if hasattr(self, 'swath_pkl_dec_gb') and self.swath_pkl_dec_gb.isChecked():
@@ -3926,6 +3951,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 key_parts.append(f"max_count:{self.max_count_tb.text()}")
             if hasattr(self, 'dec_fac_tb'):
                 key_parts.append(f"dec_fac:{self.dec_fac_tb.text()}")
+            if hasattr(self, 'keep_outer_soundings_chk'):
+                key_parts.append(f"keep_outer:{self.keep_outer_soundings_chk.isChecked()}")
+            key_parts.append(f"export_max:{getattr(self, 'export_point_limit', None)}")
         else:
             key_parts.append("pt_limit:off")
         

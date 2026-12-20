@@ -415,6 +415,8 @@ def setup(self):
     self.cbar_loc = 1  # set upper right as default colorbar/legend location
     self.n_points_max_default = 50000  # default maximum number of points to plot in order to keep reasonable speed
     self.n_points_max = 50000
+    self.n_points_max_export_default = 150000  # default max points per data set in saved/exported plots
+    self.export_point_limit = None  # set to the export cap only while saving plots
     # self.n_points_plotted = 0
     # self.n_points_plotted_arc = 0
     self.dec_fac_default = 1  # default decimation factor for point count
@@ -1645,6 +1647,55 @@ def get_lasso_keep_idx(self, n_points, is_archive):
     return np.array([i not in excluded for i in range(n_points)], dtype=bool)
 
 
+def _runtime_limit_array(values):
+    """Per-ping runtime limits as floats; non-numeric entries (e.g. 'NA') become NaN."""
+    out = np.full(len(values), np.nan, dtype=float)
+    for i, v in enumerate(values):
+        try:
+            out[i] = float(v)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def get_rtp_angle_filter_idx(self, det, angle_all, is_archive=False, print_updates=False):
+    """Boolean mask keeping soundings within the runtime swath angle limits (+ user buffer).
+
+    angle_all is port soundings then stbd soundings, Kongsberg convention (port +, stbd -).
+    max_port_deg / max_stbd_deg are positive per-ping limits; a missing limit keeps the sounding.
+    """
+    n = len(angle_all)
+    keep = np.ones(n, dtype=bool)
+    if 'max_port_deg' not in det or 'max_stbd_deg' not in det:
+        update_log(self, 'Runtime parameters for swath angle limits not available in ' +
+                   ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
+                   'angles against user-defined limits during acquisition')
+        return keep
+    try:
+        self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
+    except (TypeError, ValueError):
+        update_log(self, 'Invalid runtime angle buffer; no runtime angle filter applied')
+        return keep
+
+    port_lim = _runtime_limit_array(list(det['max_port_deg']) * 2)
+    stbd_lim = _runtime_limit_array(list(det['max_stbd_deg']) * 2)
+    if port_lim.size != n or stbd_lim.size != n:
+        update_log(self, 'Runtime angle limits do not match the number of soundings; no runtime angle filter applied')
+        return keep
+
+    angles = np.asarray(angle_all, dtype=float)
+    with np.errstate(invalid='ignore'):
+        keep_port = np.isnan(port_lim) | (angles <= port_lim + self.rtp_angle_buffer)
+        keep_stbd = np.isnan(stbd_lim) | (angles >= -stbd_lim - self.rtp_angle_buffer)
+    keep = keep_port & keep_stbd
+
+    if print_updates:
+        print('set(max_port_deg)=', set(det['max_port_deg']))
+        print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
+        print('sum of rtp_angle_idx=', int(keep.sum()))
+    return keep
+
+
 def get_speed_filter_idx(self, det, n_points):
     """Boolean mask for optional Speed (knots) filter; length n_points (port+stbd)."""
     idx = np.ones(n_points, dtype=bool)
@@ -1711,6 +1762,74 @@ def undo_lasso_exclusion(self):
     return True
 
 
+def decimation_indices(n, dec_fac):
+    """Evenly spaced indices keeping floor(n / dec_fac) of n points; dec_fac need not be a whole number."""
+    if n <= 0:
+        return np.arange(0)
+    if not dec_fac or dec_fac <= 1:
+        return np.arange(n)
+    if not np.isfinite(dec_fac):
+        return np.arange(0)
+    n_keep = int(np.floor(n / dec_fac + 1e-9))
+    return np.floor(np.arange(n_keep) * dec_fac).astype(int)
+
+
+_OUTER_SOUNDING_DEPTH_BINS = 200  # depth bins used to find the outermost port/stbd soundings
+
+
+def outer_sounding_indices(y, z, n_bins=_OUTER_SOUNDING_DEPTH_BINS):
+    """Indices of the port-most (min y) and stbd-most (max y) sounding in each depth (z) bin."""
+    y = np.asarray(y, dtype=float)
+    z = np.asarray(z, dtype=float)
+    ok = np.flatnonzero(np.isfinite(y) & np.isfinite(z))
+    if ok.size == 0 or n_bins < 1:
+        return np.arange(0)
+    z_ok = z[ok]
+    z_min, z_max = float(z_ok.min()), float(z_ok.max())
+    if z_max > z_min:
+        bins = np.minimum(((z_ok - z_min) / (z_max - z_min) * n_bins).astype(int), n_bins - 1)
+    else:
+        bins = np.zeros(ok.size, dtype=int)
+    order = np.lexsort((y[ok], bins))  # by bin, then by y within each bin
+    b_sorted = bins[order]
+    first = np.flatnonzero(np.r_[True, b_sorted[1:] != b_sorted[:-1]])  # min y per bin
+    last = np.flatnonzero(np.r_[b_sorted[1:] != b_sorted[:-1], True])  # max y per bin
+    return np.unique(ok[order[np.r_[first, last]]])
+
+
+def plot_decimation_indices(self, y_all, z_all):
+    """Indices to plot after decimation by self.dec_fac (set by apply_plot_point_limit_settings).
+
+    With 'Always keep outmost soundings' checked, the widest port/stbd soundings in each depth bin are kept
+    and the rest of the point budget is filled by even decimation of the remaining soundings.
+    """
+    n = len(y_all)
+    if n == 0 or not self.dec_fac or self.dec_fac <= 1:
+        return np.arange(n)
+    if not np.isfinite(self.dec_fac):
+        return np.arange(0)
+    n_target = int(np.floor(n / self.dec_fac + 1e-9))
+    keep_outer = bool(getattr(self, 'keep_outer_soundings_chk', None) and self.keep_outer_soundings_chk.isChecked())
+    if not keep_outer or n_target < 2:
+        return decimation_indices(n, self.dec_fac)
+    # envelope uses at most half the budget, leaving the rest for an even sample of the interior
+    n_bins = min(_OUTER_SOUNDING_DEPTH_BINS, max(n_target // 4, 1))
+    outer = outer_sounding_indices(y_all, z_all, n_bins)
+    n_rest = n_target - outer.size
+    rest = np.setdiff1d(np.arange(n), outer, assume_unique=True)
+    if n_rest <= 0 or rest.size == 0:
+        return outer
+    rest = rest[decimation_indices(rest.size, rest.size / n_rest)]
+    return np.union1d(outer, rest)
+
+
+def decimate_values(values, idx):
+    """values at idx, keeping numpy arrays as arrays and everything else as a list."""
+    if isinstance(values, np.ndarray):
+        return values[idx]
+    return [values[i] for i in idx]
+
+
 def apply_plot_point_limit_settings(self, n_points, is_archive=False, log_decimation=True):
     """Set n_points_max and dec_fac from the Limit plotted point count controls.
 
@@ -1727,7 +1846,10 @@ def apply_plot_point_limit_settings(self, n_points, is_archive=False, log_decima
             update_log(self, 'Large filtered sounding count (' + str(n_points) + ') may slow down plotting')
         return
 
-    if getattr(self, 'max_count_tb', None) and self.max_count_tb.text():
+    export_limit = getattr(self, 'export_point_limit', None)
+    if export_limit is not None:  # saving/exporting plots: use the export cap
+        self.n_points_max = float(export_limit)
+    elif getattr(self, 'max_count_tb', None) and self.max_count_tb.text():
         self.n_points_max = float(self.max_count_tb.text())
     else:
         self.n_points_max = self.n_points_max_default
@@ -1861,29 +1983,9 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
 
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
-    if self.rtp_angle_gb.isChecked():  # get idx of angles outside the runtime parameter swath angle limits
-        self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-
-        try:  # try to compare angles to runtime param limits (port pos., stbd neg. per Kongsberg convention)
-            if 'max_port_deg' in det and 'max_stbd_deg' in det:  # compare angles to runtime params if available
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(2 * det['max_port_deg']) + self.rtp_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      -1 * np.asarray(2 * det['max_stbd_deg']) - self.rtp_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)  # update rtp_angle_idx
-
-                if print_updates:
-                    print('set(max_port_deg)=', set(det['max_port_deg']))
-                    print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
-                    print('sum of rtp_angle_idx=', sum(rtp_angle_idx))
-
-            else:
-                update_log(self, 'Runtime parameters for swath angle limits not available in ' +
-                           ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
-                           'RX angles against user-defined limits during acquisition')
-
-        except RuntimeError:
-            update_log(self, 'Failure comparing RX beam angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
         self.rx_cov_buffer = float(self.rtp_cov_buffer_tb.text())
@@ -2164,19 +2266,13 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
 
         # print('before decimation, c_all=', c_all)
 
-        if self.dec_fac > 1:
-            # print('dec_fac > 1 --> attempting interp1d')
-            idx_all = np.arange(len(y_all))  # integer indices of all filtered data
-            idx_dec = np.arange(0, len(y_all) - 1, self.dec_fac)  # desired decimated indices, may be non-integer
-
-            # interpolate indices of colors, not color values directly
-            f_dec = interp1d(idx_all, idx_all, kind='nearest')  # nearest neighbor interpolation function of all indices
-            idx_new = [int(i) for i in f_dec(idx_dec)]  # list of decimated integer indices
-            # print('idx_new is now', idx_new)
-            y_all = [y_all[i] for i in idx_new]
-            z_all = [z_all[i] for i in idx_new]
-            c_all = [c_all[i] for i in idx_new]
-            # print('idx_new=', idx_new)
+        if self.dec_fac > 1:  # exact (non-integer) decimation factor
+            idx_new = plot_decimation_indices(self, y_all, z_all)
+            y_all = decimate_values(y_all, idx_new)
+            z_all = decimate_values(z_all, idx_new)
+            c_all = decimate_values(c_all, idx_new)
+            if len(self.fnames_all) == self.n_points:  # keep hover filenames aligned with plotted points
+                self.fnames_all = decimate_values(self.fnames_all, idx_new)
 
         self.n_points = len(y_all)
         
@@ -2389,9 +2485,9 @@ def _mark_loaded_sources_coverage_processed(self):
 def _kmall_parsed_xyz_has_detection_method(data):
     """True if KMALL XYZ pings include detectionMethod aligned with detectionType."""
     for ping in (data or {}).get('XYZ') or []:
-        types = ping.get('detectionType') or []
-        methods = ping.get('detectionMethod') or []
-        if len(types) > 0 and len(methods) == len(types):
+        types = ping.get('detectionType')
+        methods = ping.get('detectionMethod')
+        if _has_values(types) and methods is not None and len(methods) == len(types):
             return True
     return False
 
@@ -3051,32 +3147,50 @@ def _kmall_mrz_swath_groups(data_f):
 
     Same pingCnt and swathAlongPosition are one swath (both dual-head fans).
     Dual-swath along-track fans stay separate so EM712/EM124 plots are unchanged.
+    Returns (groups, n_missing): n_missing counts MRZs with no pingCnt, which stay ungrouped.
     """
     n = len(data_f.get('XYZ') or [])
+    recs = [_kmall_cmn_record(data_f, i) for i in range(n)]
+    cnts = [r.get('pingCnt') for r in recs]
+    n_missing = sum(c is None for c in cnts)
     groups = []
     p = 0
     while p < n:
-        rec = _kmall_cmn_record(data_f, p)
-        cnt = rec.get('pingCnt')
+        cnt = cnts[p]
         if cnt is None:
             groups.append([p])
             p += 1
             continue
         q = p + 1
-        while q < n and _kmall_cmn_record(data_f, q).get('pingCnt') == cnt:
+        while q < n and cnts[q] == cnt:
             q += 1
         by_along = {}
         for i in range(p, q):
-            along = _kmall_cmn_record(data_f, i).get('swathAlongPosition', 0)
-            by_along.setdefault(along, []).append(i)
+            by_along.setdefault(recs[i].get('swathAlongPosition', 0), []).append(i)
         for along in sorted(by_along, key=lambda a: (a is None, a)):
             groups.append(by_along[along])
         p = q
-    return groups
+    return groups, n_missing
+
+
+def _has_values(seq):
+    """True if seq is a non-empty list/tuple/array (avoids numpy's ambiguous truth value)."""
+    return seq is not None and len(seq) > 0
+
+
+def _float_at(xyz, key, idx):
+    """xyz[key][idx] as float, or NaN if missing."""
+    try:
+        return float(xyz[key][idx])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return np.nan
 
 
 def _vessel_across_angle_deg(y, z):
-    """Angle from nadir in the YZ plane (deg); +Y stbd, +Z down."""
+    """Angle from nadir to the sounding in the YZ plane (deg, + stbd); +Y stbd, +Z down.
+
+    Unlike the beam angle re RX array, this includes roll and refraction and is comparable across heads.
+    """
     try:
         y = float(y)
         z = float(z)
@@ -3089,13 +3203,13 @@ def _vessel_across_angle_deg(y, z):
     return float(np.degrees(np.arctan2(y, z)))
 
 
-def _kmall_merged_outer_soundings(data_f, grp, across_key, depth_key, bs_key, bs_scale):
+def _kmall_merged_outer_soundings(data_f, grp, across_key, depth_key, bs_key, bs_scale, angle_key):
     """Port/stbd outers among valid soundings in an MRZ group, by min/max across-track y."""
     records = []
     for p in grp:
         xyz = data_f['XYZ'][p]
-        det_int = xyz.get('detectionType') or []
-        if not det_int:
+        det_int = xyz.get('detectionType')
+        if not _has_values(det_int):
             continue
         valid = kmall_sounding_valid_mask(det_int, xyz.get('detectionMethod'))
         y = np.asarray(xyz.get(across_key, []), dtype=float)
@@ -3122,8 +3236,10 @@ def _kmall_merged_outer_soundings(data_f, grp, across_key, depth_key, bs_key, bs
         'z_stbd': z_stbd,
         'bs_port': _sounding_bs_value(xyz_port, i_p, bs_key, 'reflectivity2_dB', bs_scale),
         'bs_stbd': _sounding_bs_value(xyz_stbd, i_s, bs_key, 'reflectivity2_dB', bs_scale),
-        'rx_angle_port': _vessel_across_angle_deg(y_port, z_port),
-        'rx_angle_stbd': _vessel_across_angle_deg(y_stbd, z_stbd),
+        'rx_angle_port': _float_at(xyz_port, angle_key, i_p),
+        'rx_angle_stbd': _float_at(xyz_stbd, angle_key, i_s),
+        'swath_angle_port': _vessel_across_angle_deg(y_port, z_port),
+        'swath_angle_stbd': _vessel_across_angle_deg(y_stbd, z_stbd),
     }
 
 
@@ -3135,6 +3251,7 @@ def _install_coverage_det(self, det_new):
         self.det = det_new
         return True
     n_old = len(self.det.get('fname', []))
+    n_new = len(det_new['fname'])
     for key, value in det_new.items():
         if key not in self.det:
             self.det[key] = [np.nan] * n_old
@@ -3142,6 +3259,10 @@ def _install_coverage_det(self, det_new):
             self.det[key].extend(value)
         else:
             self.det[key] = value
+    # keys only the existing dict has (e.g. older archives): pad so every column stays one entry per ping
+    for key, value in self.det.items():
+        if key not in det_new and isinstance(value, list) and len(value) == n_old:
+            value.extend([np.nan] * n_new)
     return False
 
 
@@ -3150,6 +3271,7 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
     # KMALL: group MRZs that share pingCnt+along-track swath and keep min/max y (combined dual-head envelope).
     det_key_list = ['fname', 'model', 'datetime', 'date', 'time', 'sn',
                     'y_port', 'y_stbd', 'z_port', 'z_stbd', 'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd',
+                    'swath_angle_port', 'swath_angle_stbd',
                     'ping_mode', 'pulse_form', 'swath_mode', 'frequency', 'speed_kn',
                     'max_port_deg', 'max_stbd_deg', 'max_port_m', 'max_stbd_m',
                     'tx_x_m', 'tx_y_m', 'tx_z_m',  'tx_r_deg', 'tx_p_deg', 'tx_h_deg',
@@ -3202,7 +3324,11 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
 
         n_xyz = len(data[f]['XYZ'])
         if ftype == 'kmall' and not params_only:
-            ping_groups = _kmall_mrz_swath_groups(data[f])
+            ping_groups, n_no_ping_cnt = _kmall_mrz_swath_groups(data[f])
+            if n_no_ping_cnt:
+                update_log(self, f"Warning: {n_no_ping_cnt} of {n_xyz} MRZ records in {data[f]['fname']} have no "
+                                 "ping counter (cmnPart); dual-head pings in this file cannot be merged and will "
+                                 "plot as separate heads. Re-converting older .pkl files may fix this.")
         else:
             ping_groups = [[i] for i in range(n_xyz)]
 
@@ -3214,7 +3340,8 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
 
             if params_only:  # store zeros as placeholders to no break rest of sorting steps
                 det['fname'].append(data[f]['fname'].rsplit('/')[-1])  # store fname
-                zeros = ['y_port', 'y_stbd', 'z_port', 'z_stbd', 'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd']
+                zeros = ['y_port', 'y_stbd', 'z_port', 'z_stbd', 'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd',
+                         'swath_angle_port', 'swath_angle_stbd']
                 for k in zeros:
                     det[k].append(0)
                     # det[k].append(np.nan)  # NaN breaks plotting/colorscale steps later...
@@ -3225,7 +3352,7 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                 # KMALL outers are min/max y in the pingCnt+along-track group (combined dual-head).
                 if ftype == 'kmall':
                     outer = _kmall_merged_outer_soundings(
-                        data[f], grp, across_key, depth_key, bs_key, bs_scale)
+                        data[f], grp, across_key, depth_key, bs_key, bs_scale, angle_key)
                     if outer is None:
                         continue
                     det['fname'].append(data[f]['fname'].rsplit('/')[-1])
@@ -3237,10 +3364,12 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                     det['bs_stbd'].append(outer['bs_stbd'])
                     det['rx_angle_port'].append(outer['rx_angle_port'])
                     det['rx_angle_stbd'].append(outer['rx_angle_stbd'])
+                    det['swath_angle_port'].append(outer['swath_angle_port'])
+                    det['swath_angle_stbd'].append(outer['swath_angle_stbd'])
                 else:
                     xyz_ping = data[f]['XYZ'][p]
-                    det_int = xyz_ping.get(det_int_key) or []
-                    if not det_int:
+                    det_int = xyz_ping.get(det_int_key)
+                    if not _has_values(det_int):
                         continue
                     valid = np.asarray(det_int) <= det_int_threshold
                     idx_port, idx_stbd = outermost_valid_indices(valid)
@@ -3258,6 +3387,10 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                         xyz_ping, idx_stbd, bs_key, None, bs_scale))
                     det['rx_angle_port'].append(data[f]['XYZ'][p][angle_key][idx_port])
                     det['rx_angle_stbd'].append(data[f]['XYZ'][p][angle_key][idx_stbd])
+                    det['swath_angle_port'].append(_vessel_across_angle_deg(
+                        det['y_port'][-1], det['z_port'][-1]))
+                    det['swath_angle_stbd'].append(_vessel_across_angle_deg(
+                        det['y_stbd'][-1], det['z_stbd'][-1]))
 
             # store remaining system, mode, and install/runtime parameter info
             try:
@@ -4281,10 +4414,7 @@ def add_legend(self):
                         cbar.ax.invert_yaxis()
                 else:
                     # Solid color legend
-                    h_dict = sort_legend_labels(self, params['ax'])
-                    cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
-                                               fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                               loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
+                    cbar = _solid_color_legend(self, params['ax'], params['loc'])
             
             elif params['ax'] == self.backscatter_ax:
                 # Backscatter plot - always use backscatter colorbar
@@ -4372,10 +4502,7 @@ def add_legend(self):
             
             else:
                 # Data rate plots - use solid color legend
-                h_dict = sort_legend_labels(self, params['ax'])
-                cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
-                                           fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                           loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
+                cbar = _solid_color_legend(self, params['ax'], params['loc'])
             
             _style_legend_or_colorbar_background(cbar, alpha=0.85, parent_ax=params['ax'])
             params['cax'] = cbar  # store this colorbar
@@ -4392,13 +4519,26 @@ def add_legend(self):
                 params['cax'] = None
 
             # sort legend handles and add legend
-            h_dict = sort_legend_labels(self, params['ax'])
-            cbar = params['ax'].legend(handles=h_dict.values(), labels=h_dict.keys(),
-                                       fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
-                                       loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
+            cbar = _solid_color_legend(self, params['ax'], params['loc'])
 
             _style_legend_or_colorbar_background(cbar, alpha=0.85)
             params['cax'] = cbar  # store this colorbar
+
+
+def _solid_color_legend(self, ax, loc):
+    """Legend of the plotted series on ax, or None when nothing labeled is plotted (e.g. all files cleared).
+
+    Newer matplotlib raises on an empty handles/labels pair, so skip the legend instead.
+    """
+    h_dict = sort_legend_labels(self, ax)
+    if not h_dict:
+        old = ax.get_legend()
+        if old is not None:
+            old.remove()
+        return None
+    return ax.legend(handles=list(h_dict.values()), labels=list(h_dict.keys()),
+                     fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
+                     loc=loc, framealpha=0.85, facecolor='white', edgecolor='none')
 
 
 def sort_legend_labels(self, ax):
@@ -4412,6 +4552,41 @@ def sort_legend_labels(self, ax):
     # future: remove entries that have empty patches / no plotted data
     # return handles, labels
     return h_dict
+
+
+def _export_point_limit_value(self):
+    """Export cap from 'Max exported plotted pts', or None when the point limit is off or the field is invalid."""
+    if not (getattr(self, 'pt_count_gb', None) and self.pt_count_gb.isChecked()):
+        return None
+    tb = getattr(self, 'max_export_count_tb', None)
+    try:
+        return float(tb.text()) if tb is not None and tb.text() else float(self.n_points_max_export_default)
+    except (TypeError, ValueError):
+        return float(self.n_points_max_export_default)
+
+
+def _export_point_limit_note(self):
+    """Short note for export log lines, e.g. ' (up to 150000 plotted points per data set)'."""
+    limit = _export_point_limit_value(self)
+    if limit is None:
+        return ' (all filtered soundings plotted; point limit off)'
+    return ' (up to ' + "%.0f" % limit + ' plotted points per data set)'
+
+
+def _begin_export_point_limit(self):
+    """Replot with the export point cap before saving; returns True if a replot was done."""
+    limit = _export_point_limit_value(self)
+    if limit is None:
+        return False
+    self.export_point_limit = limit
+    update_log(self, 'Replotting with up to ' + "%.0f" % limit + ' points per data set for export... please wait...')
+    refresh_plot(self, print_time=False, call_source='export_point_limit')
+    return True
+
+
+def _end_export_point_limit(self):
+    """Back to the display point cap (the caller's final refresh_plot redraws the GUI)."""
+    self.export_point_limit = None
 
 
 def save_plot(self):
@@ -4454,6 +4629,8 @@ def save_plot(self):
     plot_path = QtWidgets.QFileDialog.getSaveFileName(self, 'Save coverage figure', current_path + '/' + fig_name)
     fname_out = plot_path[0]
     fname_out_data = fname_out.replace('.png', '_data_rate.png')
+    if fname_out:
+        _begin_export_point_limit(self)
 
     # Always use standard figure size when saving
     orig_size_swath = self.swath_figure.get_size_inches()
@@ -4467,17 +4644,20 @@ def save_plot(self):
     self.swath_figure.tight_layout(pad=2.0, rect=[0, 0, 1, 0.97])
     self.data_figure.tight_layout(pad=2.0, rect=[0, 0, 1, 0.97])
 
-    self.swath_figure.savefig(fname_out,
-                              dpi=600, facecolor='w', edgecolor='k',
-                              orientation='portrait', format=None,
-                              transparent=False, bbox_inches='tight', pad_inches=0.2,
-                              metadata=None)
+    try:
+        self.swath_figure.savefig(fname_out,
+                                  dpi=600, facecolor='w', edgecolor='k',
+                                  orientation='portrait', format=None,
+                                  transparent=False, bbox_inches='tight', pad_inches=0.2,
+                                  metadata=None)
 
-    self.data_figure.savefig(fname_out_data,
-                              dpi=600, facecolor='w', edgecolor='k',
-                              orientation='portrait', format=None,
-                              transparent=False, bbox_inches='tight', pad_inches=0.2,
-                              metadata=None)
+        self.data_figure.savefig(fname_out_data,
+                                  dpi=600, facecolor='w', edgecolor='k',
+                                  orientation='portrait', format=None,
+                                  transparent=False, bbox_inches='tight', pad_inches=0.2,
+                                  metadata=None)
+    finally:
+        _end_export_point_limit(self)
 
     # Always restore original figure size after saving
     update_log(self, 'Resetting original image size... please wait...')
@@ -4495,7 +4675,7 @@ def save_plot(self):
             config["last_plot_save_dir"] = save_dir
             save_session_config(config)
     
-    update_log(self, 'Saved figure ' + fname_out.rsplit('/')[-1])
+    update_log(self, 'Saved figure ' + fname_out.rsplit('/')[-1] + _export_point_limit_note(self))
 
 
 def save_all_plots(self):
@@ -4570,6 +4750,9 @@ def save_all_plots(self):
     save_analysis_group_json(self, save_dir, save_name.strip())
     save_acquisition_log_csv(self, save_dir)
     
+    # Replot with the export point cap (Max exported plotted pts) before saving
+    _begin_export_point_limit(self)
+
     # Update layouts for all other plots once before saving to ensure proper canvas filling
     update_other_plot_layouts(self)
     
@@ -4683,6 +4866,7 @@ def save_all_plots(self):
     refresh_data_rate_plots(self, dr_colormap=selected_data_rate_colormap)
     
     # Always restore original figure sizes after saving, then refresh once for the GUI
+    _end_export_point_limit(self)
     update_log(self, 'Resetting original image sizes... please wait...')
     for plot_type, figure in plot_types:
         if plot_type in original_sizes:
@@ -4694,7 +4878,8 @@ def save_all_plots(self):
 
     remember_export_analysis_prefs(self, parent_dir=parent_dir, save_name=save_name.strip())
 
-    update_log(self, f'Successfully exported analysis group with {saved_count} out of {len(plot_types) + len(data_rate_export_labels)} plots to: {save_dir}')
+    update_log(self, f'Successfully exported analysis group with {saved_count} out of {len(plot_types) + len(data_rate_export_labels)} plots to: {save_dir}'
+                     + _export_point_limit_note(self))
 
 
 def _unique_spec_display_name(self, basename):
@@ -4854,6 +5039,10 @@ def _collect_analysis_settings(self):
             'point_count_limit_enabled': self.pt_count_gb.isChecked() if hasattr(self, 'pt_count_gb') else True,
             'max_plotted_points': self.max_count_tb.text(),
             'decimation_factor': self.dec_fac_tb.text(),
+            'max_exported_plotted_points': (self.max_export_count_tb.text()
+                                            if hasattr(self, 'max_export_count_tb') else None),
+            'keep_outer_soundings': (self.keep_outer_soundings_chk.isChecked()
+                                     if hasattr(self, 'keep_outer_soundings_chk') else True),
             'rt_angle_filter_enabled': self.rtp_angle_gb.isChecked() if hasattr(self, 'rtp_angle_gb') else True,
             'rt_angle_buffer_deg': self.rtp_angle_buffer_tb.text(),
             'rt_coverage_filter_enabled': self.rtp_cov_gb.isChecked() if hasattr(self, 'rtp_cov_gb') else True,
@@ -4977,6 +5166,10 @@ def save_settings_info(self, save_dir, save_name):
             f.write(f"Ping Interval Range: {self.min_ping_int_tb.text()} - {self.max_ping_int_tb.text()} sec\n")
             f.write(f"Max Plotted Points: {self.max_count_tb.text()}\n")
             f.write(f"Decimation Factor: {self.dec_fac_tb.text()}\n")
+            if hasattr(self, 'max_export_count_tb'):
+                f.write(f"Max Exported Plotted Points: {self.max_export_count_tb.text()}\n")
+            if hasattr(self, 'keep_outer_soundings_chk'):
+                f.write(f"Always Keep Outmost Soundings: {self.keep_outer_soundings_chk.isChecked()}\n")
             f.write(f"RT Angle Buffer: {self.rtp_angle_buffer_tb.text()} deg\n")
             f.write(f"RT Coverage Buffer: {self.rtp_cov_buffer_tb.text()} m\n\n")
             
@@ -5150,6 +5343,10 @@ def _apply_analysis_settings(self, payload):
         self.pt_count_gb.setChecked(bool(filter_settings.get('point_count_limit_enabled')))
     if hasattr(self, 'dec_fac_tb') and filter_settings.get('decimation_factor') is not None:
         self.dec_fac_tb.setText(str(filter_settings.get('decimation_factor')))
+    if hasattr(self, 'max_export_count_tb') and filter_settings.get('max_exported_plotted_points') is not None:
+        self.max_export_count_tb.setText(str(filter_settings.get('max_exported_plotted_points')))
+    if hasattr(self, 'keep_outer_soundings_chk') and filter_settings.get('keep_outer_soundings') is not None:
+        self.keep_outer_soundings_chk.setChecked(bool(filter_settings.get('keep_outer_soundings')))
     if hasattr(self, 'rtp_angle_gb') and filter_settings.get('rt_angle_filter_enabled') is not None:
         self.rtp_angle_gb.setChecked(bool(filter_settings.get('rt_angle_filter_enabled')))
     if hasattr(self, 'rtp_angle_buffer_tb') and filter_settings.get('rt_angle_buffer_deg') is not None:
@@ -7677,6 +7874,8 @@ def sort_det_time(self):  # sort detections by time (after new files are added)
     for k, v in self.det.items():
         if isinstance(v, list) and len(v) == n:
             self.det[k] = [x for _, x in sorted(zip(datetime_orig, v))]
+        elif isinstance(v, list):
+            print(f'WARNING: sort_det_time skipped det[{k!r}] (length {len(v)} != {n} pings)')
 
     print('done sorting detection times')
 
@@ -8115,29 +8314,9 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
     # apply runtime parameter angle filter if enabled
-    if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
-        self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:  # try to compare angles to runtime param limits (port neg., stbd pos. per Kongsberg convention)
-            if 'min_port_deg' in det and 'max_stbd_deg' in det:  # compare angles to runtime params if available
-                # angle buffer can be positive or negative; more negative, more aggressive filtering
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(det['min_port_deg']) - self.rx_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      np.asarray(det['max_stbd_deg']) + self.rx_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-
-                if print_updates:
-                    print('set(min_port_deg)=', set(det['min_port_deg']))
-                    print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
-                    print('sum of rtp_angle_idx=', sum(rtp_angle_idx))
-
-            else:
-                update_log(self, 'Runtime parameters for swath angle limits not available in ' +
-                           ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
-                           'angles against user-defined limits during acquisition')
-
-        except RuntimeError:
-            update_log(self, 'Failure comparing angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     # apply runtime parameter coverage filter if enabled
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
@@ -8222,13 +8401,14 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
     apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
-    if self.dec_fac > 1:
-        y_all = y_all[::int(self.dec_fac)]
-        z_all = z_all[::int(self.dec_fac)]
-        angle_all = angle_all[::int(self.dec_fac)]
-        bs_all = bs_all[::int(self.dec_fac)]
-        c_all = c_all[::int(self.dec_fac)]
-        self.fnames_all = self.fnames_all[::int(self.dec_fac)]
+    if self.dec_fac > 1:  # exact (non-integer) decimation factor
+        idx_dec = plot_decimation_indices(self, y_all, z_all)
+        y_all = decimate_values(y_all, idx_dec)
+        z_all = decimate_values(z_all, idx_dec)
+        angle_all = decimate_values(angle_all, idx_dec)
+        bs_all = decimate_values(bs_all, idx_dec)
+        c_all = decimate_values(c_all, idx_dec)
+        self.fnames_all = decimate_values(self.fnames_all, idx_dec)
 
     # plot the data on the backscatter canvas
     if len(z_all) > 0:
@@ -8343,29 +8523,9 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
     # apply runtime parameter angle filter if enabled
-    if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
-        self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:  # try to compare angles to runtime param limits (port neg., stbd pos. per Kongsberg convention)
-            if 'min_port_deg' in det and 'max_stbd_deg' in det:  # compare angles to runtime params if available
-                # angle buffer can be positive or negative; more negative, more aggressive filtering
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(det['min_port_deg']) - self.rx_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      np.asarray(det['max_stbd_deg']) + self.rx_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-
-                if print_updates:
-                    print('set(min_port_deg)=', set(det['min_port_deg']))
-                    print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
-                    print('sum of rtp_angle_idx=', sum(rtp_angle_idx))
-
-            else:
-                update_log(self, 'Runtime parameters for swath angle limits not available in ' +
-                           ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
-                           'angles against user-defined limits during acquisition')
-
-        except RuntimeError:
-            update_log(self, 'Failure comparing angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     # apply runtime parameter coverage filter if enabled
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
@@ -8397,6 +8557,13 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
     lasso_keep_idx = get_lasso_keep_idx(self, len(y_all), is_archive)
     filter_idx = np.logical_and.reduce(
         (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
+
+    # limit plotted point count (exact, non-integer decimation factor) like the other plots
+    keep_idx = np.flatnonzero(filter_idx)
+    apply_plot_point_limit_settings(self, len(keep_idx), is_archive=is_archive, log_decimation=False)
+    if self.dec_fac > 1:
+        filter_idx = keep_idx[plot_decimation_indices(
+            self, np.asarray(y_all)[keep_idx], np.asarray(z_all)[keep_idx])]
 
     # Determine color mode based on radio button selection
     if is_archive:
@@ -8572,29 +8739,9 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
     # apply runtime parameter angle filter if enabled
-    if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
-        self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:  # try to compare angles to runtime param limits (port neg., stbd pos. per Kongsberg convention)
-            if 'min_port_deg' in det and 'max_stbd_deg' in det:  # compare angles to runtime params if available
-                # angle buffer can be positive or negative; more negative, more aggressive filtering
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(det['min_port_deg']) - self.rx_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      np.asarray(det['max_stbd_deg']) + self.rx_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-
-                if print_updates:
-                    print('set(min_port_deg)=', set(det['min_port_deg']))
-                    print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
-                    print('sum of rtp_angle_idx=', sum(rtp_angle_idx))
-
-            else:
-                update_log(self, 'Runtime parameters for swath angle limits not available in ' +
-                           ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
-                           'angles against user-defined limits during acquisition')
-
-        except RuntimeError:
-            update_log(self, 'Failure comparing angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     # apply runtime parameter coverage filter if enabled
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
@@ -8669,13 +8816,14 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
     apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
-    if self.dec_fac > 1:
-        y_all = y_all[::int(self.dec_fac)]
-        z_all = z_all[::int(self.dec_fac)]
-        angle_all = angle_all[::int(self.dec_fac)]
-        bs_all = bs_all[::int(self.dec_fac)]
-        c_all = c_all[::int(self.dec_fac)]
-        self.fnames_all = self.fnames_all[::int(self.dec_fac)]
+    if self.dec_fac > 1:  # exact (non-integer) decimation factor
+        idx_dec = plot_decimation_indices(self, y_all, z_all)
+        y_all = decimate_values(y_all, idx_dec)
+        z_all = decimate_values(z_all, idx_dec)
+        angle_all = decimate_values(angle_all, idx_dec)
+        bs_all = decimate_values(bs_all, idx_dec)
+        c_all = decimate_values(c_all, idx_dec)
+        self.fnames_all = decimate_values(self.fnames_all, idx_dec)
 
     # plot the data on the pulse form canvas
     if len(z_all) > 0:
@@ -8800,29 +8948,9 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
     # apply runtime parameter angle filter if enabled
-    if self.rtp_angle_gb.isChecked():  # get idx of angles near runtime param angle limits
-        self.rx_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:  # try to compare angles to runtime param limits (port neg., stbd pos. per Kongsberg convention)
-            if 'min_port_deg' in det and 'max_stbd_deg' in det:  # compare angles to runtime params if available
-                # angle buffer can be positive or negative; more negative, more aggressive filtering
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(det['min_port_deg']) - self.rx_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      np.asarray(det['max_stbd_deg']) + self.rx_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-
-                if print_updates:
-                    print('set(min_port_deg)=', set(det['min_port_deg']))
-                    print('set(max_stbd_deg)=', set(det['max_stbd_deg']))
-                    print('sum of rtp_angle_idx=', sum(rtp_angle_idx))
-
-            else:
-                update_log(self, 'Runtime parameters for swath angle limits not available in ' +
-                           ('archive' if is_archive else 'current') + ' data; no filtering applied for ' +
-                           'angles against user-defined limits during acquisition')
-
-        except RuntimeError:
-            update_log(self, 'Failure comparing angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     # apply runtime parameter coverage filter if enabled
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
@@ -8947,13 +9075,14 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
     apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
-    if self.dec_fac > 1:
-        y_all = y_all[::int(self.dec_fac)]
-        z_all = z_all[::int(self.dec_fac)]
-        angle_all = angle_all[::int(self.dec_fac)]
-        bs_all = bs_all[::int(self.dec_fac)]
-        c_all = c_all[::int(self.dec_fac)]
-        self.fnames_all = self.fnames_all[::int(self.dec_fac)]
+    if self.dec_fac > 1:  # exact (non-integer) decimation factor
+        idx_dec = plot_decimation_indices(self, y_all, z_all)
+        y_all = decimate_values(y_all, idx_dec)
+        z_all = decimate_values(z_all, idx_dec)
+        angle_all = decimate_values(angle_all, idx_dec)
+        bs_all = decimate_values(bs_all, idx_dec)
+        c_all = decimate_values(c_all, idx_dec)
+        self.fnames_all = decimate_values(self.fnames_all, idx_dec)
 
     # plot the data on the swath mode canvas
     if len(z_all) > 0:
@@ -9090,17 +9219,9 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
 
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
-    if self.rtp_angle_gb.isChecked():  # get idx of angles outside the runtime parameter swath angle limits
-        self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:
-            if 'max_port_deg' in det and 'max_stbd_deg' in det:
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(2 * det['max_port_deg']) + self.rtp_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      -1 * np.asarray(2 * det['max_stbd_deg']) - self.rtp_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-        except RuntimeError:
-            update_log(self, 'Failure comparing RX beam angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     if self.rtp_cov_gb.isChecked():  # get idx of soundings with coverage near runtime param cov limits
         self.rx_cov_buffer = float(self.rtp_cov_buffer_tb.text())
@@ -9140,13 +9261,14 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
     apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
 
     # decimate data if necessary
-    if self.dec_fac > 1:
-        y_all = y_all[::int(self.dec_fac)]
-        z_all = z_all[::int(self.dec_fac)]
-        angle_all = angle_all[::int(self.dec_fac)]
-        bs_all = bs_all[::int(self.dec_fac)]
-        c_all = c_all[::int(self.dec_fac)]
-        self.fnames_all = self.fnames_all[::int(self.dec_fac)]
+    if self.dec_fac > 1:  # exact (non-integer) decimation factor
+        idx_dec = plot_decimation_indices(self, y_all, z_all)
+        y_all = decimate_values(y_all, idx_dec)
+        z_all = decimate_values(z_all, idx_dec)
+        angle_all = decimate_values(angle_all, idx_dec)
+        bs_all = decimate_values(bs_all, idx_dec)
+        c_all = decimate_values(c_all, idx_dec)
+        self.fnames_all = decimate_values(self.fnames_all, idx_dec)
 
     # plot the data on the frequency canvas
     if len(z_all) > 0:
@@ -9231,17 +9353,9 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
 
     speed_idx = get_speed_filter_idx(self, det, len(y_all))
 
-    if self.rtp_angle_gb.isChecked():
-        self.rtp_angle_buffer = float(self.rtp_angle_buffer_tb.text())
-        try:
-            if 'max_port_deg' in det and 'max_stbd_deg' in det:
-                rtp_angle_idx_port = np.less_equal(np.asarray(angle_all),
-                                                   np.asarray(2 * det['max_port_deg']) + self.rtp_angle_buffer)
-                rtp_angle_idx_stbd = np.greater_equal(np.asarray(angle_all),
-                                                      -1 * np.asarray(2 * det['max_stbd_deg']) - self.rtp_angle_buffer)
-                rtp_angle_idx = np.logical_and(rtp_angle_idx_port, rtp_angle_idx_stbd)
-        except RuntimeError:
-            update_log(self, 'Failure comparing RX beam angles to runtime params; no angle filter applied')
+    if self.rtp_angle_gb.isChecked():  # keep soundings within runtime swath angle limits (+ buffer)
+        rtp_angle_idx = get_rtp_angle_filter_idx(self, det, angle_all, is_archive=is_archive,
+                                                 print_updates=print_updates)
 
     if self.rtp_cov_gb.isChecked():
         self.rx_cov_buffer = float(self.rtp_cov_buffer_tb.text())
@@ -9269,12 +9383,12 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
         self.z_max = max(self.z_max, max(z_all))
 
     apply_plot_point_limit_settings(self, len(y_all), is_archive=is_archive)
-    if self.dec_fac > 1:
-        step = int(self.dec_fac)
-        y_all = y_all[::step]
-        z_all = z_all[::step]
-        c_all = c_all[::step]
-        self.fnames_all = self.fnames_all[::step]
+    if self.dec_fac > 1:  # exact (non-integer) decimation factor
+        idx_dec = plot_decimation_indices(self, y_all, z_all)
+        y_all = decimate_values(y_all, idx_dec)
+        z_all = decimate_values(z_all, idx_dec)
+        c_all = decimate_values(c_all, idx_dec)
+        self.fnames_all = decimate_values(self.fnames_all, idx_dec)
 
     if len(z_all) == 0:
         return 0
@@ -9538,6 +9652,7 @@ def convert_files_to_pickle(self):
                     'fname', 'model', 'datetime', 'date', 'time', 'sn',
                     'y_port', 'y_stbd', 'z_port', 'z_stbd', 
                     'bs_port', 'bs_stbd', 'rx_angle_port', 'rx_angle_stbd',
+                    'swath_angle_port', 'swath_angle_stbd',
                     'ping_mode', 'pulse_form', 'swath_mode', 'frequency',
                     'max_port_deg', 'max_stbd_deg', 'max_port_m', 'max_stbd_m',
                     'tx_x_m', 'tx_y_m', 'tx_z_m', 'tx_r_deg', 'tx_p_deg', 'tx_h_deg',
@@ -10415,7 +10530,7 @@ def load_swath_pkl(self):
                         self, self.data_new, print_updates=self.print_updates, params_only=False)
                     created = _install_coverage_det(self, det_new)
                     if created:
-                        update_log(self, f"Created new detection dictionary with {len(self.det)} keys")
+                        update_log(self, f"Created new detection dictionary with {len(self.det.get('fname', []))} soundings")
                     else:
                         update_log(self, "Appended new data to existing detection dictionary")
                     
