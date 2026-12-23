@@ -410,6 +410,8 @@ def update_system_info(self, det, force_update=False, fname_str_replace=''):
 			self.cruise_name_updated = True
 
 		try:
+			if det['model'][0] == 'NA':
+				raise ValueError('model not stored in this file')
 			self.model_name = 'EM ' + str(det['model'][0])
 
 			if not self.model_updated or force_update:

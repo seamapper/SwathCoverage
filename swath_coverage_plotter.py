@@ -30,7 +30,7 @@ Key features:
 - Dark Fusion theme
 """
 # Version tracking for the application
-__version__ = "2026.29" 
+__version__ = "2026.30" 
 
 # BSD-3-Clause License
 #
@@ -271,6 +271,7 @@ class MainWindow(QtWidgets.QMainWindow):
         
         # Store original file paths for path display toggle
         self.original_swath_pkl_paths = {}  # Store original paths for Swath PKL files
+        self.swath_pkl_sources = {}  # Map loaded Swath PKL paths to the source filename stored with their soundings
         self.spec_source_paths = {}  # Map displayed spec names to full file paths
         
         # Initialize decimation cache for performance optimization
@@ -399,9 +400,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.load_archive_btn.clicked.connect(lambda: load_archive(self))
         self.load_archive_dir_btn.clicked.connect(self.add_archive_files_from_directory)
         self.remove_archive_btn.clicked.connect(self.remove_selected_archive_files)
-        self.clear_archive_btn.clicked.connect(self.clear_all_archive_files)
+        self.clear_archive_btn.clicked.connect(lambda: self.clear_all_archive_files())
         self.remove_swath_pkl_btn.clicked.connect(self.remove_selected_swath_pkl_files)
-        self.clear_swath_pkl_btn.clicked.connect(self.clear_all_swath_pkl_files)
+        self.clear_swath_pkl_btn.clicked.connect(lambda: self.clear_all_swath_pkl_files())
         self.convert_swath_pkl_archive_btn.clicked.connect(lambda: convert_swath_pkl_to_archive(self))
         self.load_swath_pkl_btn.clicked.connect(lambda: load_swath_pkl(self))
         self.get_pkl_dir_btn.clicked.connect(self.add_pkl_files_from_directory)
@@ -410,6 +411,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # Analysis and plotting buttons
         self.load_spec_btn.clicked.connect(lambda: load_spec(self))
         self.remove_spec_btn.clicked.connect(self.remove_selected_spec_curves)
+        self.clear_spec_btn.clicked.connect(self.clear_all_spec_curves)
         self.calc_coverage_btn.clicked.connect(lambda: calc_coverage(self))
         self.index_dir_chk.toggled.connect(self._on_index_dir_toggled)
         self.index_dir_btn.clicked.connect(self._on_index_dir_btn_clicked)
@@ -1097,6 +1099,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                         'IN DEVELOPMENT: Load theoretical performance file')
         self.remove_spec_btn = PushButton('Remove Selected', btnw, btnh, 'remove_spec_btn',
                                           'Remove selected specification curves from the list and plot')
+        self.clear_spec_btn = PushButton('Remove All', btnw, btnh, 'clear_spec_btn',
+                                         'Remove all specification curves from the list and plot')
         self.calc_coverage_btn = PushButton('Calculate Coverage', btnw, btnh, 'calc_coverage_btn',
                                             'Calculate coverage from loaded files')
         self.calc_coverage_btn.setEnabled(False)  # Disable on startup until files are loaded
@@ -1342,7 +1346,7 @@ class MainWindow(QtWidgets.QMainWindow):
         specifications_layout = QtWidgets.QVBoxLayout()
         
         # Specification buttons
-        spec_btn_layout = BoxLayout([self.load_spec_btn, self.remove_spec_btn], 'v')
+        spec_btn_layout = BoxLayout([self.load_spec_btn, self.remove_spec_btn, self.clear_spec_btn], 'v')
         spec_btn_gb = GroupBox('Specification Management', spec_btn_layout, False, False, 'spec_btn_gb')
         
         # Specification curves file list
@@ -1626,35 +1630,34 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         Remove selected archive files from the archive file list and data structures.
         """
-        selected_items = self.archive_file_list.selectedItems()
-        if not selected_items:
+        rows = sorted(self.archive_file_list.row(item) for item in self.archive_file_list.selectedItems())
+        if not rows:
             return
         
-        removed_files = []
-        for item in selected_items:
-            filename = item.text()
-            removed_files.append(filename)
-            # Remove from archive data structures
-            if filename in self.det_archive:
-                self.det_archive.pop(filename, None)
-            if filename in self.archive_filenames:
-                self.archive_filenames.remove(filename)
-            # Remove from file list widget
-            self.archive_file_list.takeItem(self.archive_file_list.row(item))
+        # Use full paths, not the displayed text, which depends on the Show Path checkbox
+        paths = [self._get_source_list_item_path(i, self.archive_file_list.item(i), 'archive')
+                 for i in range(self.archive_file_list.count())]
+        removed_files = [os.path.basename(paths[row]) for row in rows]
+        for row in reversed(rows):
+            self.archive_file_list.takeItem(row)
+            del paths[row]
+        self.archive_filenames = paths
+        self.original_archive_paths = dict(enumerate(paths))
         
-        if removed_files:
-            self.update_log(f"Removed {len(removed_files)} archive file(s): {', '.join(removed_files)}")
-            # Update button states and refresh plot if needed
-            self.update_file_buttons()
-            # Rebuild original archive path mapping after removals
-            self.original_archive_paths = {}
-            for idx in range(self.archive_file_list.count()):
-                if hasattr(self, 'archive_filenames') and idx < len(self.archive_filenames):
-                    self.original_archive_paths[idx] = self.archive_filenames[idx]
-            if hasattr(self, 'refresh_plot'):
-                refresh_plot(self, call_source='remove_archive_files')
+        # det_archive is keyed by filename; keep it if a remaining archive has the same name
+        remaining = {os.path.basename(path) for path in paths}
+        for fname in removed_files:
+            if fname not in remaining:
+                self.det_archive.pop(fname, None)
+        if not paths:
+            self._uncheck_show_archive_data()
+        
+        self.update_log(f"Removed {len(removed_files)} archive file(s): {', '.join(removed_files)}")
+        self._invalidate_decimation_cache()
+        self.update_file_buttons()
+        refresh_plot(self, call_source='remove_archive_files')
 
-    def clear_all_archive_files(self):
+    def clear_all_archive_files(self, refresh=True):
         """
         Clear all archive files from the archive file list and data structures.
         """
@@ -1664,70 +1667,94 @@ class MainWindow(QtWidgets.QMainWindow):
         self.archive_file_list.clear()
         self.det_archive = {}
         self.archive_filenames = []
-        self.show_data_chk_arc.setChecked(False)
         self.original_archive_paths = {}
+        self._uncheck_show_archive_data()
         
         self.update_log("Cleared all archive files")
-        # Update button states and refresh plot if needed
+        self._invalidate_decimation_cache()
         self.update_file_buttons()
-        if hasattr(self, 'refresh_plot'):
+        if refresh:
             refresh_plot(self, call_source='clear_all_archive_files')
+
+    def _uncheck_show_archive_data(self):
+        """Uncheck Show archive data without scheduling a second, delayed refresh."""
+        self.show_data_chk_arc.blockSignals(True)
+        self.show_data_chk_arc.setChecked(False)
+        self.show_data_chk_arc.blockSignals(False)
 
     def remove_selected_swath_pkl_files(self):
         """
         Remove selected Swath PKL files from the swath PKL file list and data structures.
         """
-        selected_items = self.swath_pkl_file_list.selectedItems()
-        if not selected_items:
+        rows = sorted(self.swath_pkl_file_list.row(item) for item in self.swath_pkl_file_list.selectedItems())
+        if not rows:
             return
         
-        removed_files = []
-        for item in selected_items:
-            filename = item.text()
-            removed_files.append(filename)
-            # Remove from file list widget
-            self.swath_pkl_file_list.takeItem(self.swath_pkl_file_list.row(item))
-            # Remove from data structures if they exist
-            if hasattr(self, 'data_new') and self.data_new:
-                # Find and remove from data_new
-                for key in list(self.data_new.keys()):
-                    if self.data_new[key].get('fname', '') == filename:
-                        del self.data_new[key]
-                        break
+        # Use full paths, not the displayed text, which depends on the Show Path checkbox
+        paths = [self._get_source_list_item_path(i, self.swath_pkl_file_list.item(i), 'swath_pkl')
+                 for i in range(self.swath_pkl_file_list.count())]
+        removed_paths = [paths[row] for row in rows]
+        for row in reversed(rows):
+            self.swath_pkl_file_list.takeItem(row)
+            del paths[row]
+        self.original_swath_pkl_paths = dict(enumerate(paths))
+        self._drop_swath_pkl_data(removed_paths)
         
-        if removed_files:
-            self.update_log(f"Removed {len(removed_files)} Swath PKL file(s): {', '.join(removed_files)}")
-            # Update button states and refresh plot if needed
-            self.update_file_buttons()
-            if hasattr(self, 'refresh_plot'):
-                refresh_plot(self, call_source='remove_swath_pkl_files')
+        removed_files = [os.path.basename(path) for path in removed_paths]
+        self.update_log(f"Removed {len(removed_files)} Swath PKL file(s): {', '.join(removed_files)}")
+        self.update_file_buttons()
+        refresh_plot(self, call_source='remove_swath_pkl_files')
 
-    def clear_all_swath_pkl_files(self):
+    def clear_all_swath_pkl_files(self, refresh=True):
         """
         Clear all Swath PKL files from the swath PKL file list and data structures.
         """
-        if self.swath_pkl_file_list.count() == 0:
+        n_files = self.swath_pkl_file_list.count()
+        if n_files == 0:
             return
         
-        # Get all files from the swath PKL file list
-        pkl_files = []
-        for i in range(self.swath_pkl_file_list.count()):
-            item = self.swath_pkl_file_list.item(i)
-            if item:
-                pkl_files.append(item.text())
-        
-        # Clear the swath PKL file list
         self.swath_pkl_file_list.clear()
+        self.original_swath_pkl_paths = {}
+        self._drop_swath_pkl_data(list(self.swath_pkl_sources))
         
-        # Clear data_new if it exists
-        if hasattr(self, 'data_new'):
-            self.data_new = {}
-        
-        self.update_log(f"Cleared {len(pkl_files)} Swath PKL file(s)")
-        # Update button states and refresh plot if needed
+        self.update_log(f"Cleared {n_files} Swath PKL file(s)")
         self.update_file_buttons()
-        if hasattr(self, 'refresh_plot'):
+        if refresh:
             refresh_plot(self, call_source='clear_all_swath_pkl_files')
+
+    def _drop_swath_pkl_data(self, pkl_paths):
+        """Remove soundings loaded from these Swath PKL files from the plotted data.
+
+        Soundings are stored under the source filename (e.g. .kmall), so they are kept
+        when the same source is still loaded from another PKL or was parsed from raw.
+        """
+        removed = {self.swath_pkl_sources.pop(path) for path in pkl_paths if path in self.swath_pkl_sources}
+        raw_names = {os.path.basename(str(self.file_list.item(i).data(1) or self.file_list.item(i).text()))
+                     for i in range(self.file_list.count())}
+        still_loaded = set(self.swath_pkl_sources.values()) | (raw_names & set(self.fnames_plotted_cov))
+        kept = removed & still_loaded
+        if kept:
+            self.update_log(f"Soundings kept because the source is still loaded elsewhere: {', '.join(sorted(kept))}")
+        drop = removed - still_loaded
+        if not drop:
+            return
+
+        if isinstance(getattr(self, 'data_new', None), dict):
+            left = [d for d in self.data_new.values() if swath_pkl_source_name(d) not in drop]
+            self.data_new = dict(enumerate(left))
+
+        fnames = (self.det or {}).get('fname') or []
+        keep = [i for i, fname in enumerate(fnames) if fname not in drop]
+        if len(keep) < len(fnames):
+            clear_lasso_exclusions(self)  # exclusions are stored by sounding index
+            if keep:
+                n = len(fnames)
+                for key, value in self.det.items():
+                    if isinstance(value, list) and len(value) == n:
+                        self.det[key] = [value[i] for i in keep]
+            else:
+                self.det = {}
+        self._invalidate_decimation_cache()
 
     def remove_selected_spec_curves(self):
         """
@@ -1757,8 +1784,25 @@ class MainWindow(QtWidgets.QMainWindow):
         if removed_files:
             self.update_log(f"Removed {len(removed_files)} specification curve(s): {', '.join(removed_files)}")
             # Refresh plot to remove spec lines
-            if hasattr(self, 'refresh_plot'):
-                refresh_plot(self, call_source='remove_selected_spec_curves')
+            refresh_plot(self, call_source='remove_selected_spec_curves')
+
+    def clear_all_spec_curves(self):
+        """
+        Remove all specification curves from the spec file list and data structures.
+        """
+        n_curves = self.spec_file_list.count()
+        if n_curves == 0:
+            self.update_log("No specification curves to remove")
+            return
+
+        self.spec_file_list.clear()
+        self.spec = {}
+        self.spec_colors = {}
+        self.spec_source_paths = {}
+
+        self.update_log(f"Removed all {n_curves} specification curve(s)")
+        # Refresh plot to remove spec lines
+        refresh_plot(self, call_source='clear_all_spec_curves')
 
     def _setup_param_search_controls(self):
         """Create parameter search controls shown on the Parameters plot tab."""
@@ -3527,36 +3571,9 @@ class MainWindow(QtWidgets.QMainWindow):
                             pkl_files.append(os.path.join(selected_dir, filename))
                 
                 if pkl_files:
-                    # Add the PKL files to the swath PKL file list
-                    added_count = 0
-                    newly_added_files = []
-                    for pkl_file in pkl_files:
-                        # Check if file is already in the list
-                        already_exists = False
-                        for i in range(self.swath_pkl_file_list.count()):
-                            if self.swath_pkl_file_list.item(i).text() == pkl_file:
-                                already_exists = True
-                                break
-                        
-                        if not already_exists:
-                            # Store the original path for path display toggle
-                            # Check if "Show Path" checkbox is enabled to determine what to display
-                            show_path = self.show_swath_pkl_path_chk.isChecked()
-                            display_text = pkl_file if show_path else os.path.basename(pkl_file)
-                            
-                            self.swath_pkl_file_list.addItem(display_text)
-                            item_index = self.swath_pkl_file_list.count() - 1
-                            self.original_swath_pkl_paths[item_index] = pkl_file
-                            newly_added_files.append(pkl_file)
-                            added_count += 1
-                    
-                    self.update_log(f"Added {added_count} PKL files from directory")
+                    # Loading adds each file to the list; files already loaded are skipped
+                    self.load_new_pkl_files(pkl_files)
                     self.update_file_buttons()
-                    
-                    # Automatically load the PKL files after adding them
-                    if added_count > 0:
-                        self.update_log("Auto-loading PKL files from directory...")
-                        self.load_new_pkl_files(newly_added_files)
                 else:
                     self.update_log("No PKL files found in the selected directory")
                     
@@ -3700,6 +3717,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if pkl_files:  # Only invalidate if we have files to process
                 self._invalidate_decimation_cache()
 
+            # Only this batch is processed below; reprocessing data_new would count earlier files again
+            pkl_files = [path.replace('\\', '/') for path in pkl_files]  # same form as file dialog paths
+            batch = []
+            batch_sources = {}
+            loaded_sources = loaded_swath_sources(self)
+
             total_files = len(pkl_files)
             try:
                 from .libs.swath_coverage_lib import (
@@ -3754,57 +3777,31 @@ class MainWindow(QtWidgets.QMainWindow):
                             from libs.swath_coverage_lib import apply_swath_pkl_decimation
                         data = apply_swath_pkl_decimation(self, data)
                     
-                    # Add to data_new and filenames
-                    self.data_new[filename] = data
+                    source_name = swath_pkl_source_name(data, filename)
+                    if source_name in loaded_sources:
+                        self.update_log(f"Skipped {filename}: soundings from {source_name} are already loaded")
+                        continue
+                    if 'fname' not in data:
+                        data['fname'] = filename
+                    fill_missing_swath_pkl_fields(self, data, pickle_file)
+                    batch.append(data)
+                    batch_sources[pickle_file] = source_name
+                    loaded_sources.add(source_name)
                     self.filenames.append(pickle_file)
-                    if hasattr(self, 'swath_pkl_file_list'):
-                        existing_items = [self.swath_pkl_file_list.item(j).text() for j in range(self.swath_pkl_file_list.count())]
-                        display_text = pickle_file if getattr(self, 'show_swath_pkl_path_chk', None) and self.show_swath_pkl_path_chk.isChecked() else filename
-                        if display_text not in existing_items:
-                            self.swath_pkl_file_list.addItem(display_text)
-                            if hasattr(self, 'original_swath_pkl_paths'):
-                                self.original_swath_pkl_paths[self.swath_pkl_file_list.count() - 1] = pickle_file
+                    list_swath_pkl_file(self, pickle_file)
                     
                     self.update_log(f"✓ Loaded swath pickle: {filename} ({status})")
             
             # Process the loaded data using the same logic as load_swath_pkl
-            if self.data_new:
+            if batch:
                 try:
-                    from .libs.swath_coverage_lib import interpretMode, sortDetectionsCoverage, update_system_info, refresh_plot
+                    from .libs.swath_coverage_lib import interpretMode, sortDetectionsCoverage, update_system_info, refresh_plot, _install_coverage_det
                 except ImportError:
-                    from libs.swath_coverage_lib import interpretMode, sortDetectionsCoverage, update_system_info, refresh_plot
+                    from libs.swath_coverage_lib import interpretMode, sortDetectionsCoverage, update_system_info, refresh_plot, _install_coverage_det
                 
-                # Convert data_new to list format expected by interpretMode
-                data_list = []
-                for key, data in self.data_new.items():
-                    # Add fname field to data if it doesn't exist
-                    if 'fname' not in data:
-                        data['fname'] = key
-                    data_list.append(data)
-                
-                # Interpret modes
-                interpreted_data = interpretMode(self, data_list, print_updates=self.print_updates)
-                
-                # Convert interpreted data back to dictionary format
-                if isinstance(interpreted_data, list):
-                    # Convert list back to dictionary using filenames as keys
-                    self.data_new = {}
-                    for i, data in enumerate(interpreted_data):
-                        if 'fname' in data:
-                            key = data['fname']
-                        else:
-                            key = f"file_{i}"
-                        self.data_new[key] = data
-                else:
-                    self.data_new = interpreted_data
-                
-                # Convert data_new to list format expected by sortDetectionsCoverage
-                data_list = []
-                for key, data in self.data_new.items():
-                    data_list.append(data)
-                
-                # Sort detections
-                det_new = sortDetectionsCoverage(self, data_list, print_updates=self.print_updates, params_only=False)
+                # Interpret modes and sort detections
+                batch = interpretMode(self, batch, print_updates=self.print_updates)
+                det_new = sortDetectionsCoverage(self, batch, print_updates=self.print_updates, params_only=False)
 
                 if det_new.get('fname'):
                     clear_lasso_exclusions(self)
@@ -3814,8 +3811,17 @@ class MainWindow(QtWidgets.QMainWindow):
                     else:
                         self.update_log("Appended new data to existing detection dictionary")
                 
+                self.data_new = dict(enumerate([*(self.data_new or {}).values(), *batch]))
+                self.swath_pkl_sources.update(batch_sources)
+                
                 # Update system information
                 update_system_info(self, self.det, force_update=True)
+                
+                # Show the new data (removing all sources unchecks this); refreshed just below
+                if self.det and not self.show_data_chk.isChecked():
+                    self.show_data_chk.blockSignals(True)
+                    self.show_data_chk.setChecked(True)
+                    self.show_data_chk.blockSignals(False)
                 
                 # Refresh plot
                 refresh_plot(self, print_time=True, call_source='load_swath_pkl_from_list')
@@ -3823,9 +3829,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 # Mark decimation cache as valid after successful processing
                 self.decimation_cache_valid = True
                 
-                self.update_log(f"✓ Loaded {len(pkl_files)} PKL files successfully")
+                self.update_log(f"✓ Loaded {len(batch)} PKL files successfully")
             else:
-                self.update_log("No data loaded from PKL files")
+                self.update_log("No new data loaded from PKL files")
                 
         except Exception as e:
             self.update_log(f"*** ERROR: Failed to load swath pickle files ***")

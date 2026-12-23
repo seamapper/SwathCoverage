@@ -440,10 +440,20 @@ def interpretMode(self, data, print_updates):
 			for p in range(len(data[f]['XYZ'])):
 				# get depth mode from list and add qualifier if manually selected
 				# print('for ping p=', p, 'depthMode is', data[f]['RTP'][p]['depthMode'])
-				manual_mode = data[f]['RTP'][p]['depthMode'] >= 100  # check if manual selection
-				mode_idx = str(data[f]['RTP'][p]['depthMode'])[-1]  # get last character for depth mode
-				data[f]['XYZ'][p]['PING_MODE'] = mode_dict.get(mode_idx, 'NA') + (' (Manual)' if manual_mode else '')
-				data[f]['XYZ'][p]['PULSE_FORM'] = pulse_dict.get(str(data[f]['RTP'][p]['pulseForm']), 'NA')
+				# older PKLs may lack these fields; keep any mode already stored with the ping, otherwise NA
+				ping = data[f]['XYZ'][p]
+				depth_mode = data[f]['RTP'][p].get('depthMode')
+				if depth_mode is None:
+					ping['PING_MODE'] = ping.get('PING_MODE') or 'NA'
+				else:
+					manual_mode = depth_mode >= 100  # check if manual selection
+					mode_idx = str(depth_mode)[-1]  # get last character for depth mode
+					ping['PING_MODE'] = mode_dict.get(mode_idx, 'NA') + (' (Manual)' if manual_mode else '')
+				pulse_form = data[f]['RTP'][p].get('pulseForm')
+				if pulse_form is None:
+					ping['PULSE_FORM'] = ping.get('PULSE_FORM') or 'NA'
+				else:
+					ping['PULSE_FORM'] = pulse_dict.get(str(pulse_form), 'NA')
 
 				# store default frequency based on model, update from runtime param text in sortCoverageDetections
 				# data[f]['XYZ'][p]['FREQUENCY'] = freq_dict[str(data[f]['XYZ'][p]['MODEL'])]

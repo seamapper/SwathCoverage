@@ -580,8 +580,8 @@ class ConversionWorker(QThread):
                     'reflectivity1_dB': xyz_entry.get('reflectivity1_dB', []),
                     'reflectivity2_dB': xyz_entry.get('reflectivity2_dB', []),
                     'beamAngleReRx_deg': xyz_entry.get('beamAngleReRx_deg', []),
-                    'PING_MODE': xyz_entry.get('PING_MODE', 0),
-                    'PULSE_FORM': xyz_entry.get('PULSE_FORM', 0),
+                    'PING_MODE': xyz_entry.get('PING_MODE', 'NA'),
+                    'PULSE_FORM': xyz_entry.get('PULSE_FORM', 'NA'),
                     'FREQUENCY': xyz_entry.get('FREQUENCY', 'NA')
                 }
                 optimized_data['XYZ'].append(minimal_xyz)
@@ -593,26 +593,26 @@ class ConversionWorker(QThread):
             if 'HDR' in data and len(data['HDR']) > 0:
                 for hdr_entry in data['HDR']:
                     optimized_data['HDR'].append({
-                        'echoSounderID': hdr_entry.get('echoSounderID', 712),
-                        'dgdatetime': hdr_entry.get('dgdatetime', datetime.datetime.now())
+                        'echoSounderID': hdr_entry.get('echoSounderID', 'NA'),
+                        'dgdatetime': hdr_entry.get('dgdatetime', datetime.datetime(1, 1, 1))
                     })
             else:
                 for _ in range(len(xyz_data)):
                     optimized_data['HDR'].append({
-                        'echoSounderID': 712,
-                        'dgdatetime': datetime.datetime.now()
+                        'echoSounderID': 'NA',
+                        'dgdatetime': datetime.datetime(1, 1, 1)
                     })
 
             optimized_data['RTP'] = []
             if 'RTP' in data and len(data['RTP']) > 0:
                 for rtp_entry in data['RTP']:
                     optimized_data['RTP'].append({
-                        'depthMode': rtp_entry.get('depthMode', 0),
-                        'pulseForm': rtp_entry.get('pulseForm', 0)
+                        'depthMode': rtp_entry.get('depthMode'),
+                        'pulseForm': rtp_entry.get('pulseForm')
                     })
             else:
                 for _ in range(len(xyz_data)):
-                    optimized_data['RTP'].append({'depthMode': 0, 'pulseForm': 0})
+                    optimized_data['RTP'].append({'depthMode': None, 'pulseForm': None})
 
             if 'IP' in data:
                 optimized_data['IP'] = {
@@ -623,10 +623,8 @@ class ConversionWorker(QThread):
 
             if 'IOP' in data:
                 optimized_data['IOP'] = {
-                    'header': data['IOP'].get('header', [{'dgdatetime': datetime.datetime.now()}]),
-                    'runtime_txt': data['IOP'].get(
-                        'runtime_txt',
-                        ['Max angle Port: 0\nMax angle Starboard: 0\nMax coverage Port: 0\nMax coverage Starboard: 0'])
+                    'header': data['IOP'].get('header', []),
+                    'runtime_txt': data['IOP'].get('runtime_txt', [])
                 }
 
             if 'cmnPart' in data:

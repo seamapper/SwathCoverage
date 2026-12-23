@@ -506,7 +506,7 @@ def update_button_states(self):
         # Highlight Calculate Coverage only for source files not yet coverage-processed.
         # Scan Parameters should not clear this; adding files should turn it back on.
         if data_files:
-            processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov}
+            processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov} | swath_pkl_loaded_sources(self)
             has_new_data_files = any(_coverage_parse_basename(f) not in processed for f in data_files)
     
     # Coverage must be calculated (det populated with sounding arrays) before archiving is allowed.
@@ -1659,6 +1659,58 @@ def _runtime_limit_array(values):
     return out
 
 
+def _runtime_cov_limits(values):
+    """Runtime coverage limits (m) for port then stbd soundings; a missing limit is inf, which keeps the sounding."""
+    lims = _runtime_limit_array(list(values) * 2)
+    lims[np.isnan(lims)] = np.inf
+    return lims
+
+
+# Color of pings whose mode is missing or not in the color set for the plot
+NA_COLOR = 'gray'
+
+
+def _base_mode(mode):
+    """Mode name without qualifiers, e.g., 'Very Deep (Manual)' --> 'Very Deep'."""
+    return ' '.join(str(mode).split('(')[0].split()[:2])
+
+
+def _ping_mode_color_set(self, modes):
+    """Color set and legend title for the depth modes; EM2040 .all files store frequency in the ping mode field."""
+    model = str(getattr(self, 'model_name', ''))
+    if ('EM 2040' in model or 'EM2040' in model) and any('kHz' in str(mode) for mode in set(modes)):
+        return ({'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold', 'NA': NA_COLOR},
+                'Freq. (EM 2040, SIS 4)')
+    return ({'Very Shallow': 'red', 'Shallow': 'darkorange', 'Medium': 'gold',
+             'Deep': 'limegreen', 'Deeper': 'darkturquoise', 'Very Deep': 'blue',
+             'Extra Deep': 'indigo', 'Extreme Deep': 'black', 'NA': NA_COLOR}, 'Depth Mode')
+
+
+def _mode_color_indices(modes, c_set):
+    """Index of each mode in c_set; modes not in c_set get the 'NA' index rather than another mode's color."""
+    mode_to_index = {mode: idx for idx, mode in enumerate(c_set)}
+    return [mode_to_index.get(mode, mode_to_index.get('NA', 0)) for mode in modes]
+
+
+def _shown_modes(self, key):
+    """Unique values of det[key] among the new and archive data that are switched on."""
+    dets = []
+    if getattr(self, 'det', None) and self.show_data_chk.isChecked():
+        dets.append(self.det)
+    if getattr(self, 'det_archive', None) and self.show_data_chk_arc.isChecked():
+        dets.extend(self.det_archive.values())
+    return {mode for det in dets for mode in det.get(key, [])}
+
+
+def _mode_legend_handles(self, key, c_set):
+    """Legend patches for c_set, listing 'NA' only when some plotted pings have that color."""
+    modes = _shown_modes(self, key)
+    if key == 'ping_mode':
+        modes = {_base_mode(mode) for mode in modes}
+    has_na = any(mode == 'NA' or mode not in c_set for mode in modes)
+    return [patches.Patch(color=c, label=l) for l, c in c_set.items() if l != 'NA' or has_na]
+
+
 def get_rtp_angle_filter_idx(self, det, angle_all, is_archive=False, print_updates=False):
     """Boolean mask keeping soundings within the runtime swath angle limits (+ user buffer).
 
@@ -1942,7 +1994,7 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
     if ((is_archive and not self.show_data_chk_arc.isChecked())
             or (not is_archive and not self.show_data_chk.isChecked())):
         print('returning from plotter because the toggle for this data type is unchecked')
-        return
+        return 0
 
     # set up indices for optional masking on angle, depth, bs; all idx true until fail optional filter settings
     # all soundings masked for nans (e.g., occasional nans in EX0908 data)
@@ -1995,9 +2047,9 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
             if 'max_port_m' in det and 'max_stbd_m' in det:  # compare coverage to runtime params if available
                 # coverage buffer is negative; more negative, more aggressive filtering
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
 
                 if print_updates:
@@ -2185,7 +2237,7 @@ def plot_coverage(self, det, is_archive=False, print_updates=False, det_name='de
         elif cmode == 'frequency':  # define dict of frequencies
             c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold',
                      '70-100 kHz': 'limegreen', '40-100 kHz': 'darkturquoise', '40-70 kHz': 'blue',
-                     '30 kHz': 'indigo', '12 kHz': 'black', 'NA': 'white'}
+                     '30 kHz': 'indigo', '12 kHz': 'black', 'NA': NA_COLOR}
             self.legend_label = 'Frequency'
 
         # get integer corresponding to mode of each detection; as long as c_set is consistent, this should keep
@@ -2472,7 +2524,7 @@ def _mark_loaded_sources_coverage_processed(self):
     """Treat currently loaded raw sources as coverage-processed until new files are added."""
     if not hasattr(self, 'fnames_plotted_cov') or self.fnames_plotted_cov is None:
         self.fnames_plotted_cov = []
-    processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov}
+    processed = {_coverage_parse_basename(f) for f in self.fnames_plotted_cov} | swath_pkl_loaded_sources(self)
     exts = tuple(raw_swath_extensions())
     for path in getattr(self, 'filenames', []) or []:
         if not path or not str(path).strip() or not str(path).lower().endswith(exts):
@@ -2938,6 +2990,14 @@ def calc_coverage(self, params_only=False):
     else:  # plotting full coverage: find unplotted files (and/or delete zeros in det dict if only scanned previously)
         fnames_new = get_new_file_list(self, raw_swath_extensions(), self.fnames_plotted_cov)
         # print('params_only is FALSE, fnames_new = ', fnames_new)
+        # soundings already loaded from a Swath PKL of the same file would be counted twice
+        in_pkl = swath_pkl_loaded_sources(self)
+        fnames_skip = [f for f in fnames_new if _coverage_parse_basename(f) in in_pkl]
+        if fnames_skip:
+            fnames_new = [f for f in fnames_new if f not in fnames_skip]
+            update_log(self, f"Skipped {len(fnames_skip)} file(s) already loaded from Swath PKL "
+                             f"(remove the PKL to use the raw file): "
+                             f"{', '.join(_coverage_parse_basename(f) for f in fnames_skip)}")
         print('self.fnames_scanned_params =', self.fnames_scanned_params)
         fnames_del = [f.rsplit('/', 1)[-1] for f in fnames_new if f.rsplit('/', 1)[-1] in self.fnames_scanned_params]
         # print('got fnames_to_remove_from_det_dict =', fnames_del)
@@ -3623,23 +3683,16 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
                     if print_updates and self.verbose_logging:
                         print(f'Method 3: Using runtime parameter parsing for ping {p}: {swath_mode}')
                 
-                # Method 4: Default based on file type and common configurations
+                # Not stored in any source: report NA rather than assuming a common configuration
                 if swath_mode is None or swath_mode == 'NA':
-                    # For KMALL files, most modern systems use Dual Swath by default
-                    if ftype == 'kmall':
-                        swath_mode = 'Dual Swath (Dynamic)'
-                    else:
-                        swath_mode = 'Single Swath'
-                    
-                    if print_updates and self.verbose_logging:
-                        print(f'Method 4: Using default swath mode for {ftype}: {swath_mode}')
+                    swath_mode = 'NA'
 
                 det['swath_mode'].append(swath_mode)
 
                 # parse frequency from runtime parameter text, if available
                 frequency_rt = None
                 try:
-                    if rt is not None:
+                    if rt is not None and 'Frequency:' in rt:
                         # print('trying to split runtime text')
                         frequency_rt = rt.split('Frequency:')[-1].split('\n')[0].strip().replace('kHz', ' kHz')
                         # print('frequency string from runtime text =', frequency_rt)
@@ -3657,7 +3710,8 @@ def sortDetectionsCoverage(self, data, print_updates=False, params_only=False):
 
                 if print_updates and self.verbose_logging:
                     # print('found IOP_idx=', IOP_idx, 'with IOP_datetime=', data[f]['IOP']['dgdatetime'][IOP_idx])
-                    print('found IOP_idx=', IOP_idx, 'with IOP_datetime=', IOP_datetimes[IOP_idx])
+                    if IOP_datetimes:
+                        print('found IOP_idx=', IOP_idx, 'with IOP_datetime=', IOP_datetimes[IOP_idx])
                     print('max_port_deg=', det['max_port_deg'][-1])
                     print('max_stbd_deg=', det['max_stbd_deg'][-1])
                     print('max_port_m=', det['max_port_m'][-1])
@@ -3751,7 +3805,7 @@ def _usable_title_part(text):
     part = str(text).strip()
     if not part:
         return ''
-    if part.lower() in ('n/a', 'na', 'ship name n/a', 'cruise n/a', 'cruise name n/a'):
+    if part.lower() in ('n/a', 'na', 'model n/a', 'ship name n/a', 'cruise n/a', 'cruise name n/a'):
         return ''
     return part
 
@@ -4497,27 +4551,18 @@ def add_legend(self):
             
             elif params['ax'] == self.pingmode_ax:
                 # Ping mode plot - always use discrete color legend for ping modes
-                # Create ping mode legend handles
-                pingmode_c_set = {'Very Shallow': 'red', 'Shallow': 'darkorange', 'Medium': 'gold',
-                                 'Deep': 'limegreen', 'Deeper': 'darkturquoise', 'Very Deep': 'blue',
-                                 'Extra Deep': 'indigo', 'Extreme Deep': 'black'}
-                
-                # EM2040 .all files store frequency mode in the ping mode field
-                if hasattr(self, 'model_name') and self.model_name.find('2040') > -1:
-                    pingmode_c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold'}
-                    pingmode_legend_label = 'Freq. (EM 2040, SIS 4)'
-                else:
-                    pingmode_legend_label = 'Depth Mode'
-                
-                pingmode_legend_handles = [patches.Patch(color=c, label=l) for l, c in pingmode_c_set.items()]
+                # Same color set as the plot, so EM2040 depth modes and SIS 4 frequencies are both labeled correctly
+                pingmode_c_set, pingmode_legend_label = _ping_mode_color_set(
+                    self, _shown_modes(self, 'ping_mode'))
+                pingmode_legend_handles = _mode_legend_handles(self, 'ping_mode', pingmode_c_set)
                 cbar = params['ax'].legend(handles=pingmode_legend_handles, title=pingmode_legend_label,
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
                                            loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
             
             elif params['ax'] == self.pulseform_ax:
                 # Pulse form plot - always use discrete color legend for pulse forms
-                pulseform_c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue'}
-                pulseform_legend_handles = [patches.Patch(color=c, label=l) for l, c in pulseform_c_set.items()]
+                pulseform_c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue', 'NA': NA_COLOR}
+                pulseform_legend_handles = _mode_legend_handles(self, 'pulse_form', pulseform_c_set)
                 cbar = params['ax'].legend(handles=pulseform_legend_handles, title='Pulse Form',
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
                                            loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
@@ -4537,8 +4582,8 @@ def add_legend(self):
                 # Frequency plot - always use discrete color legend for frequencies
                 frequency_c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold',
                                   '70-100 kHz': 'limegreen', '40-100 kHz': 'darkturquoise', '40-70 kHz': 'blue',
-                                  '30 kHz': 'indigo', '12 kHz': 'black', 'NA': 'white'}
-                frequency_legend_handles = [patches.Patch(color=c, label=l) for l, c in frequency_c_set.items()]
+                                  '30 kHz': 'indigo', '12 kHz': 'black', 'NA': NA_COLOR}
+                frequency_legend_handles = _mode_legend_handles(self, 'frequency', frequency_c_set)
                 cbar = params['ax'].legend(handles=frequency_legend_handles, title='Frequency',
                                            fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size,
                                            loc=params['loc'], framealpha=0.85, facecolor='white', edgecolor='none')
@@ -5568,12 +5613,12 @@ def import_analysis_group(self):
             update_log(self, 'Analysis group import cancelled by user.')
             return
 
-    # Clear existing loaded sources
-    remove_cov_files(self, clear_all=True)
+    # Clear existing loaded sources; remove_cov_files last, as its refresh covers all three
     if hasattr(self, 'clear_all_swath_pkl_files'):
-        self.clear_all_swath_pkl_files()
+        self.clear_all_swath_pkl_files(refresh=False)
     if hasattr(self, 'clear_all_archive_files'):
-        self.clear_all_archive_files()
+        self.clear_all_archive_files(refresh=False)
+    remove_cov_files(self, clear_all=True)
     if hasattr(self, 'spec_file_list'):
         self.spec_file_list.clear()
     if hasattr(self, 'spec'):
@@ -6291,28 +6336,14 @@ def _build_data_rate_color_style(self, det, cmode):
 
     elif cmode == 'ping_mode':
         style['categorical'] = True
-        c_set = {'Very Shallow': 'red', 'Shallow': 'darkorange', 'Medium': 'gold',
-                 'Deep': 'limegreen', 'Deeper': 'darkturquoise', 'Very Deep': 'blue',
-                 'Extra Deep': 'indigo', 'Extreme Deep': 'black'}
-        style['legend_label'] = 'Depth Mode'
-        modes = det.get('ping_mode', [])
-        mode_all_base = []
-        for m in modes:
-            base = str(m).split('(')[0].strip()
-            base = ' '.join(base.split()[:2])
-            mode_all_base.append(base)
-        if (hasattr(self, 'model_name') and
-                ('EM 2040' in self.model_name or 'EM2040' in self.model_name) and
-                any('kHz' in mode for mode in set(mode_all_base))):
-            c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold'}
-            style['legend_label'] = 'Freq. (EM 2040, SIS 4)'
+        c_set, style['legend_label'] = _ping_mode_color_set(self, det.get('ping_mode', []))
         style['cset'] = c_set
         style['cmap'] = ListedColormap([c_set[k] for k in c_set.keys()])
         style['clim'] = [0, len(c_set) - 1]
 
     elif cmode == 'pulse_form':
         style['categorical'] = True
-        c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue'}
+        c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue', 'NA': NA_COLOR}
         style['cset'] = c_set
         style['legend_label'] = 'Pulse Form'
         style['cmap'] = ListedColormap([c_set[k] for k in c_set.keys()])
@@ -6339,6 +6370,7 @@ def _build_data_rate_color_style(self, det, cmode):
                 color_idx += 1
         if not actual_c_set:
             actual_c_set = {'Single Swath': 'red', 'Dual Swath': 'blue'}
+        actual_c_set.setdefault('NA', NA_COLOR)
         style['cset'] = actual_c_set
         style['legend_label'] = 'Swath Mode'
         style['cmap'] = ListedColormap([actual_c_set[k] for k in actual_c_set.keys()])
@@ -6348,7 +6380,7 @@ def _build_data_rate_color_style(self, det, cmode):
         style['categorical'] = True
         c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold',
                  '70-100 kHz': 'limegreen', '40-100 kHz': 'darkturquoise', '40-70 kHz': 'blue',
-                 '30 kHz': 'indigo', '12 kHz': 'black', 'NA': 'white'}
+                 '30 kHz': 'indigo', '12 kHz': 'black', 'NA': NA_COLOR}
         style['cset'] = c_set
         style['legend_label'] = 'Frequency'
         style['cmap'] = ListedColormap([c_set[k] for k in c_set.keys()])
@@ -6376,28 +6408,11 @@ def _build_data_rate_ping_colors(self, det, cmode, style=None):
                         np.asarray(det.get('bs_stbd', []), dtype=float)], axis=0)
 
     if cmode == 'ping_mode':
-        modes = det.get('ping_mode', [''] * n)
-        mode_all_base = []
-        for m in modes:
-            base = str(m).split('(')[0].strip()
-            mode_all_base.append(' '.join(base.split()[:2]))
-        mode_to_index = {mode: idx for idx, mode in enumerate(style['cset'].keys())}
-        return np.asarray([mode_to_index.get(mode, 0) for mode in mode_all_base], dtype=float)
+        modes = [_base_mode(m) for m in det.get('ping_mode', ['NA'] * n)]
+        return np.asarray(_mode_color_indices(modes, style['cset']), dtype=float)
 
-    if cmode == 'pulse_form':
-        modes = det.get('pulse_form', [''] * n)
-        mode_to_index = {mode: idx for idx, mode in enumerate(style['cset'].keys())}
-        return np.asarray([mode_to_index.get(mode, 0) for mode in modes], dtype=float)
-
-    if cmode == 'swath_mode':
-        modes = det.get('swath_mode', [''] * n)
-        mode_to_index = {mode: idx for idx, mode in enumerate(style['cset'].keys())}
-        return np.asarray([mode_to_index.get(mode, 0) for mode in modes], dtype=float)
-
-    if cmode == 'frequency':
-        modes = det.get('frequency', [''] * n)
-        mode_to_index = {mode: idx for idx, mode in enumerate(style['cset'].keys())}
-        return np.asarray([mode_to_index.get(mode, 0) for mode in modes], dtype=float)
+    if cmode in ('pulse_form', 'swath_mode', 'frequency'):
+        return np.asarray(_mode_color_indices(det.get(cmode, ['NA'] * n), style['cset']), dtype=float)
 
     return np.zeros(n, dtype=float)
 
@@ -6466,7 +6481,7 @@ def add_data_rate_ping_interval_legend(self):
         return
 
     if style.get('categorical'):
-        handles = [patches.Patch(color=c, label=l) for l, c in style['cset'].items()]
+        handles = _mode_legend_handles(self, style['cmode'], style['cset'])
         params['cax'] = ax.legend(handles=handles, title=style['legend_label'],
                                   fontsize=font_size, title_fontsize=title_size, loc=loc,
                                   framealpha=0.85, facecolor='white', edgecolor='none')
@@ -8119,17 +8134,17 @@ def get_param_changes(self, search_dict={}, update_log=False, header='', include
 
                 if crit['condition'] == '==':
                     print('looking for swath limits that EQUAL the user value')
-                    idx_temp = [i for i in idx_temp if float(self.det[param][i]) == float(crit['value'])]
+                    idx_temp = [i for i in idx_temp if _runtime_limit_array([self.det[param][i]])[0] == float(crit['value'])]
                     print('updated idx_temp = ', idx_temp)
 
                 elif crit['condition'] == '<=':
                     print('looking for swath limits that are LESS THAN OR EQUAL TO the user value')
-                    idx_temp = [i for i in idx_temp if float(self.det[param][i]) <= float(crit['value'])]
+                    idx_temp = [i for i in idx_temp if _runtime_limit_array([self.det[param][i]])[0] <= float(crit['value'])]
                     print('updated idx_temp = ', idx_temp)
 
                 elif crit['condition'] == '>=':
                     print('looking for swath limits that are GREATER THAN OR EQUAL RO the user value')
-                    idx_temp = [i for i in idx_temp if float(self.det[param][i]) >= float(crit['value'])]
+                    idx_temp = [i for i in idx_temp if _runtime_limit_array([self.det[param][i]])[0] >= float(crit['value'])]
                     print('updated idx_temp = ', idx_temp)
 
                 else:
@@ -8163,13 +8178,13 @@ def get_param_changes(self, search_dict={}, update_log=False, header='', include
                     # elif param in ['max_port_deg', 'max_stbd_deg', 'max_port_m', 'max_stbd_m']:  # compare text value
                     else:  # evaluate setting COMPARISON (e.g., compare limit value against user text input)
                         if crit['condition'] == '==':
-                            all_match = float(self.det[param][i]) == float(crit['value'])
+                            all_match = _runtime_limit_array([self.det[param][i]])[0] == float(crit['value'])
 
                         elif crit['condition'] == '<=':
-                            all_match = float(self.det[param][i]) <= float(crit['value'])
+                            all_match = _runtime_limit_array([self.det[param][i]])[0] <= float(crit['value'])
 
                         elif crit['condition'] == '>=':
-                            all_match = float(self.det[param][i]) >= float(crit['value'])
+                            all_match = _runtime_limit_array([self.det[param][i]])[0] >= float(crit['value'])
 
                 print('    just finished comparison, all_match =', all_match)
 
@@ -8399,9 +8414,9 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
             if 'max_port_m' in det and 'max_stbd_m' in det:  # compare coverage to runtime params if available
                 # coverage buffer is negative; more negative, more aggressive filtering
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
 
                 if print_updates:
@@ -8608,9 +8623,9 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
             if 'max_port_m' in det and 'max_stbd_m' in det:  # compare coverage to runtime params if available
                 # coverage buffer is negative; more negative, more aggressive filtering
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
 
                 if print_updates:
@@ -8658,30 +8673,8 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
         c_all = det['ping_mode'] + det['ping_mode']  # duplicate ping mode for port and stbd
 
         # Normalize ping mode strings to base mode (strip anything in parentheses)
-        mode_all_base = []
-        for m in c_all:
-            # Remove anything in parentheses and after, then split by whitespace and take first two words
-            base = m.split('(')[0].strip()
-            base = ' '.join(base.split()[:2])
-            mode_all_base.append(base)
-
-        c_set = {'Very Shallow': 'red', 'Shallow': 'darkorange', 'Medium': 'gold',
-                 'Deep': 'limegreen', 'Deeper': 'darkturquoise', 'Very Deep': 'blue',
-                 'Extra Deep': 'indigo', 'Extreme Deep': 'black'}
-        # EM2040 .all files store frequency mode in the ping mode field; replace color set accordingly
-        # Check for exact EM2040 model and frequency data in ping mode field
-        if (hasattr(self, 'model_name') and 
-            ('EM 2040' in self.model_name or 'EM2040' in self.model_name) and 
-            any([mode.find('kHz') > -1 for mode in set(mode_all_base)])):
-            print('***using frequency info for ping mode***')
-            c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold'}
-            pingmode_legend_label = 'Freq. (EM 2040, SIS 4)'
-            mode_all_base = [m for m in mode_all_base]  # no normalization needed for kHz
-        else:
-            pingmode_legend_label = 'Depth Mode'
-
-        mode_to_index = {mode: idx for idx, mode in enumerate(c_set.keys())}
-        c_all_numeric = [mode_to_index.get(mode, 0) for mode in mode_all_base]  # default to 0 if mode not found
+        c_set, _ = _ping_mode_color_set(self, c_all)
+        c_all_numeric = _mode_color_indices([_base_mode(m) for m in c_all], c_set)
 
         # Create colormap from the color set
         from matplotlib.colors import ListedColormap
@@ -8824,9 +8817,9 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
             if 'max_port_m' in det and 'max_stbd_m' in det:  # compare coverage to runtime params if available
                 # coverage buffer is negative; more negative, more aggressive filtering
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
 
                 if print_updates:
@@ -8870,7 +8863,7 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
     print('cmode is pulse form, len c_all=', len(c_all))
     
     # Create color mapping for pulse forms (similar to plot_coverage)
-    c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue'}
+    c_set = {'CW': 'red', 'Mixed': 'limegreen', 'FM': 'blue', 'NA': NA_COLOR}
     pulseform_legend_label = 'Pulse Form'
 
     # filter the data after storing the color data
@@ -8906,9 +8899,7 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
         # plot the pulse form data
         if cmode == 'pulse_form':
             # Convert string pulse forms to numeric indices for colormap
-            mode_to_index = {mode: idx for idx, mode in enumerate(c_set.keys())}
-            c_all_numeric = [mode_to_index.get(mode, 0) for mode in c_all]  # default to 0 if mode not found
-            c_all = c_all_numeric  # replace string list with numeric list
+            c_all = _mode_color_indices(c_all, c_set)
             
             # Create colormap from the color set
             from matplotlib.colors import ListedColormap
@@ -9033,9 +9024,9 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
             if 'max_port_m' in det and 'max_stbd_m' in det:  # compare coverage to runtime params if available
                 # coverage buffer is negative; more negative, more aggressive filtering
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
 
                 if print_updates:
@@ -9235,12 +9226,10 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
         # Create color mapping for frequencies (must match the legend colors exactly)
         c_set = {'400 kHz': 'red', '300 kHz': 'darkorange', '200 kHz': 'gold',
                  '70-100 kHz': 'limegreen', '40-100 kHz': 'darkturquoise', '40-70 kHz': 'blue',
-                 '30 kHz': 'indigo', '12 kHz': 'black', 'NA': 'white'}
+                 '30 kHz': 'indigo', '12 kHz': 'black', 'NA': NA_COLOR}
         
         # Convert string frequencies to numeric indices for colormap
-        mode_to_index = {mode: idx for idx, mode in enumerate(c_set.keys())}
-        c_all_numeric = [mode_to_index.get(freq, 0) for freq in c_all]  # default to 0 if freq not found
-        c_all = c_all_numeric  # replace string list with numeric list
+        c_all = _mode_color_indices(c_all, c_set)
         
         # Create colormap from the color set
         from matplotlib.colors import ListedColormap
@@ -9301,9 +9290,9 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
         try:
             if 'max_port_m' in det and 'max_stbd_m' in det:
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
         except RuntimeError:
             update_log(self, 'Failure comparing coverage to runtime params; no coverage filter applied')
@@ -9435,9 +9424,9 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
         try:
             if 'max_port_m' in det and 'max_stbd_m' in det:
                 rtp_cov_idx_port = np.greater_equal(np.asarray(y_all),
-                                                    -1 * np.asarray(2 * det['max_port_m']) - self.rx_cov_buffer)
+                                                    -1 * _runtime_cov_limits(det['max_port_m']) - self.rx_cov_buffer)
                 rtp_cov_idx_stbd = np.less_equal(np.asarray(y_all),
-                                                 np.asarray(2 * det['max_stbd_m']) + self.rx_cov_buffer)
+                                                 _runtime_cov_limits(det['max_stbd_m']) + self.rx_cov_buffer)
                 rtp_cov_idx = np.logical_and(rtp_cov_idx_port, rtp_cov_idx_stbd)
         except RuntimeError:
             update_log(self, 'Failure comparing coverage to runtime params; no coverage filter applied')
@@ -9754,8 +9743,8 @@ def convert_files_to_pickle(self):
                             'reflectivity1_dB': xyz_entry.get('reflectivity1_dB', []),
                             'reflectivity2_dB': xyz_entry.get('reflectivity2_dB', []),
                             'beamAngleReRx_deg': xyz_entry.get('beamAngleReRx_deg', []),
-                            'PING_MODE': xyz_entry.get('PING_MODE', 0),
-                            'PULSE_FORM': xyz_entry.get('PULSE_FORM', 0),
+                            'PING_MODE': xyz_entry.get('PING_MODE', 'NA'),
+                            'PULSE_FORM': xyz_entry.get('PULSE_FORM', 'NA'),
                             'FREQUENCY': xyz_entry.get('FREQUENCY', 'NA')
                         }
                         optimized_data['XYZ'].append(minimal_xyz)
@@ -9779,8 +9768,8 @@ def convert_files_to_pickle(self):
                     optimized_data['RTP'] = []
                     for rtp_entry in data['RTP']:
                         minimal_rtp = {
-                            'depthMode': rtp_entry.get('depthMode', 0),
-                            'pulseForm': rtp_entry.get('pulseForm', 0)
+                            'depthMode': rtp_entry.get('depthMode'),
+                            'pulseForm': rtp_entry.get('pulseForm')
                         }
                         optimized_data['RTP'].append(minimal_rtp)
                 
@@ -9808,8 +9797,8 @@ def convert_files_to_pickle(self):
                     optimized_data['HDR'] = []
                     for hdr_entry in data['HDR']:
                         minimal_hdr = {
-                            'echoSounderID': hdr_entry.get('echoSounderID', 712),
-                            'dgdatetime': hdr_entry.get('dgdatetime', datetime.datetime.now())
+                            'echoSounderID': hdr_entry.get('echoSounderID', 'NA'),
+                            'dgdatetime': hdr_entry.get('dgdatetime', UNKNOWN_PING_TIME)
                         }
                         optimized_data['HDR'].append(minimal_hdr)
                 
@@ -9822,8 +9811,8 @@ def convert_files_to_pickle(self):
                 # Add essential IOP data required by sortDetectionsCoverage
                 if 'IOP' in data:
                     optimized_data['IOP'] = {
-                        'header': data['IOP'].get('header', [{'dgdatetime': datetime.datetime.now()}]),
-                        'runtime_txt': data['IOP'].get('runtime_txt', ['Max angle Port: 0\nMax angle Starboard: 0\nMax coverage Port: 0\nMax coverage Starboard: 0'])
+                        'header': data['IOP'].get('header', []),
+                        'runtime_txt': data['IOP'].get('runtime_txt', [])
                     }
                 
                 # Check if compression is enabled
@@ -10068,25 +10057,7 @@ def _load_pickle_files_as_swath(self, pickle_files):
                     if field not in data:
                         data[field] = []
                 
-                # Ensure RTP and HDR data are present (required by interpretMode)
-                if 'RTP' not in data:
-                    # Create minimal RTP data if missing (for old pickle files)
-                    data['RTP'] = []
-                    if 'XYZ' in data:
-                        for _ in range(len(data['XYZ'])):
-                            data['RTP'].append({
-                                'depthMode': 0,  # Default depth mode
-                                'pulseForm': 0   # Default pulse form
-                            })
-                
-                if 'HDR' not in data:
-                    # Create minimal HDR data if missing (for old pickle files)
-                    data['HDR'] = []
-                    if 'XYZ' in data:
-                        for _ in range(len(data['XYZ'])):
-                            data['HDR'].append({
-                                'echoSounderID': 712  # Default to EM712 (40-100 kHz) which is common
-                            })
+                fill_missing_swath_pkl_fields(self, data, pickle_file)
                 
                 # Add to data_new and filenames
                 self.data_new[filename] = data
@@ -10232,6 +10203,88 @@ def load_pickle_file(self, pickle_file):
         
     except Exception as e:
         raise Exception(f"Failed to load pickle file: {str(e)}")
+
+
+def swath_pkl_source_name(data, default=''):
+    """Source filename of Swath PKL data, as sortDetectionsCoverage stores it in det['fname']."""
+    fname = data.get('fname') if isinstance(data, dict) else None
+    return (fname if isinstance(fname, str) and fname else default).rsplit('/')[-1]
+
+
+def loaded_swath_sources(self):
+    """Source filenames whose soundings are in self.det (excluding parameter-only scans)."""
+    scanned_only = set(getattr(self, 'fnames_scanned_params', None) or []) - \
+        set(getattr(self, 'fnames_plotted_cov', None) or [])
+    return set((getattr(self, 'det', None) or {}).get('fname') or []) - scanned_only
+
+
+def swath_pkl_loaded_sources(self):
+    """Source filenames whose plotted soundings came from a Swath PKL."""
+    return set(getattr(self, 'swath_pkl_sources', {}).values()) & loaded_swath_sources(self)
+
+
+def list_swath_pkl_file(self, pickle_file):
+    """Add a Swath PKL to the source list unless that path is already listed."""
+    if pickle_file in self.original_swath_pkl_paths.values():
+        return
+    show_path = self.show_swath_pkl_path_chk.isChecked()
+    self.swath_pkl_file_list.addItem(pickle_file if show_path else os.path.basename(pickle_file))
+    self.original_swath_pkl_paths[self.swath_pkl_file_list.count() - 1] = pickle_file
+
+
+# Placeholder for pings with no stored time (also used for GSF)
+UNKNOWN_PING_TIME = datetime.datetime(1, 1, 1)
+
+
+def fill_missing_swath_pkl_fields(self, data, pickle_file):
+    """Add the fields that sorting needs but an older KMALL Swath PKL lacks, without inventing values.
+
+    Modes, frequency, and runtime limits come out as 'NA'; missing backscatter and beam angles come out as NaN.
+    """
+    if not str(data.get('fname', '')).lower().endswith('.kmall') or 'XYZ' not in data:
+        return data
+    pings = data['XYZ']
+    data.setdefault('fsize', os.path.getsize(pickle_file))
+    data.setdefault('fsize_wc', np.nan)
+    missing = []
+
+    for xyz in pings:
+        xyz.setdefault('bytes_from_last_ping', 0)
+        if 'detectionType' not in xyz:  # no flags stored; treat the soundings that were kept as valid
+            xyz['detectionType'] = [0] * len(xyz.get('z_reRefPoint_m', []))
+
+    rtp = data['RTP'] = list(data.get('RTP') or [])
+    rtp.extend({} for _ in range(len(pings) - len(rtp)))
+    if any(r.get('depthMode') is None and x.get('PING_MODE', 0) in (0, 'NA') for r, x in zip(rtp, pings)):
+        missing.append('depth mode')
+    if any(r.get('pulseForm') is None and x.get('PULSE_FORM', 0) in (0, 'NA') for r, x in zip(rtp, pings)):
+        missing.append('pulse form')
+
+    hdr = data['HDR'] = list(data.get('HDR') or [])
+    hdr.extend({} for _ in range(len(pings) - len(hdr)))
+    if any('echoSounderID' not in h for h in hdr):
+        missing.append('model')
+    iop = data['IOP'] = dict(data.get('IOP') or {})
+    iop.setdefault('header', [])
+    if not iop.setdefault('runtime_txt', []):
+        missing.append('runtime parameters')
+
+    unknown_time = UNKNOWN_PING_TIME
+    if any('dgdatetime' not in h for h in hdr):
+        missing.append('ping times')
+        # stored times may be UTC-aware, and aware and naive times cannot be compared
+        stored = [h['dgdatetime'] for h in [*hdr, *iop['header']] if 'dgdatetime' in h]
+        unknown_time = UNKNOWN_PING_TIME.replace(tzinfo=stored[0].tzinfo if stored else None)
+        if len(set(iop['runtime_txt'])) > 1:  # settings changed during the file; cannot tell which apply to each ping
+            iop['runtime_txt'] = []
+    for h in hdr:
+        h.setdefault('echoSounderID', 'NA')
+        h.setdefault('dgdatetime', unknown_time)
+
+    if missing:
+        update_log(self, f"Warning: {os.path.basename(pickle_file)} does not include {', '.join(missing)}; "
+                         "settings that depend on these are shown as NA. Re-converting the source file may fix this.")
+    return data
 
 
 def recover_ping_bytes_from_pickle_data(data):
@@ -10380,6 +10433,11 @@ def load_swath_pkl(self):
             if not hasattr(self, 'print_updates'):
                 self.print_updates = True
             
+            # Only this batch is processed below; reprocessing data_new would count earlier files again
+            batch = {}
+            batch_sources = {}
+            loaded_sources = loaded_swath_sources(self)
+
             # Process each pickle file
             successful_files = 0
             total_files = len(pickle_files)
@@ -10409,6 +10467,10 @@ def load_swath_pkl(self):
                 try:
                     # Load pickle file
                     data, status = load_pickle_file(self, pickle_file)
+                    source_name = swath_pkl_source_name(data, filename)
+                    if source_name in loaded_sources:
+                        update_log(self, f"Skipped {filename}: soundings from {source_name} are already loaded")
+                        continue
                     data = recover_ping_bytes_from_pickle_data(data)
                     
                     # Apply decimation if enabled
@@ -10423,20 +10485,13 @@ def load_swath_pkl(self):
                     self.filenames.append(pickle_file)
                     
                     # Add to swath PKL file list widget
-                    if hasattr(self, 'swath_pkl_file_list'):
-                        display_text = pickle_file if getattr(self, 'show_swath_pkl_path_chk', None) and self.show_swath_pkl_path_chk.isChecked() else filename
-                        self.swath_pkl_file_list.addItem(display_text)
-                        if hasattr(self, 'original_swath_pkl_paths'):
-                            self.original_swath_pkl_paths[self.swath_pkl_file_list.count() - 1] = pickle_file
+                    list_swath_pkl_file(self, pickle_file)
                     
                     # Process the data as swath data (not archive)
                     if hasattr(self, 'data_new'):
-                        if not self.data_new:
-                            self.data_new = {}
-                        
-                        # Add to data_new with a unique key
-                        data_key = len(self.data_new)
-                        self.data_new[data_key] = data
+                        batch[len(batch)] = data
+                        batch_sources[pickle_file] = source_name
+                        loaded_sources.add(source_name)
                         
                         # Add file size information
                         if 'fsize' not in data:
@@ -10481,25 +10536,7 @@ def load_swath_pkl(self):
                             if field not in data:
                                 data[field] = []
                         
-                        # Ensure RTP and HDR data are present (required by interpretMode)
-                        if 'RTP' not in data:
-                            # Create minimal RTP data if missing (for old pickle files)
-                            data['RTP'] = []
-                            if 'XYZ' in data:
-                                for _ in range(len(data['XYZ'])):
-                                    data['RTP'].append({
-                                        'depthMode': 0,  # Default depth mode
-                                        'pulseForm': 0   # Default pulse form
-                                    })
-                        
-                        if 'HDR' not in data:
-                            # Create minimal HDR data if missing (for old pickle files)
-                            data['HDR'] = []
-                            if 'XYZ' in data:
-                                for _ in range(len(data['XYZ'])):
-                                    data['HDR'].append({
-                                        'echoSounderID': 712  # Default to EM712 (40-100 kHz) which is common
-                                    })
+                        fill_missing_swath_pkl_fields(self, data, pickle_file)
                         
                         successful_files += 1
                         
@@ -10519,89 +10556,22 @@ def load_swath_pkl(self):
             # Process the loaded data
             if successful_files > 0:
                 # Interpret modes and sort detections
-                if hasattr(self, 'data_new') and self.data_new:
-                    update_log(self, f"Processing {len(self.data_new)} loaded pickle files...")
+                if batch:
+                    update_log(self, f"Processing {len(batch)} loaded pickle files...")
                     
                     # Interpret modes
-                    self.data_new = interpretMode(self, self.data_new, print_updates=self.print_updates)
-                    
-                    # Convert data_new to list format expected by sortDetectionsCoverage
-                    data_list = []
-                    for key, data in self.data_new.items():
-                        data_list.append(data)
+                    batch = interpretMode(self, batch, print_updates=self.print_updates)
                     
                     # Sort detections to extract swath mode and other required fields
                     update_log(self, "Extracting detection data and swath mode information...")
                     clear_lasso_exclusions(self)
                     
-                    # Add missing detection fields to loaded pickle files for backward compatibility
-                    for f in range(len(self.data_new)):
-                        if 'XYZ' in self.data_new[f]:
-                            for p in range(len(self.data_new[f]['XYZ'])):
-                                xyz_entry = self.data_new[f]['XYZ'][p]
-                                
-                                # Add missing detection fields with default values
-                                if 'detectionType' not in xyz_entry:
-                                    xyz_entry['detectionType'] = [0] * len(xyz_entry.get('z_reRefPoint_m', []))
-                                if 'reflectivity1_dB' not in xyz_entry:
-                                    xyz_entry['reflectivity1_dB'] = [0.0] * len(xyz_entry.get('z_reRefPoint_m', []))
-                                if 'beamAngleReRx_deg' not in xyz_entry:
-                                    xyz_entry['beamAngleReRx_deg'] = [0.0] * len(xyz_entry.get('z_reRefPoint_m', []))
-                                
-                                # Add missing ping mode fields with realistic values
-                                if 'PING_MODE' not in xyz_entry:
-                                    # Create varied ping modes based on ping index for better visualization
-                                    ping_modes = ['Very Shallow', 'Shallow', 'Medium', 'Deep', 'Deeper', 'Very Deep', 'Extra Deep']
-                                    xyz_entry['PING_MODE'] = ping_modes[p % len(ping_modes)]
-                                if 'PULSE_FORM' not in xyz_entry:
-                                    # Create varied pulse forms based on ping index
-                                    pulse_forms = ['CW', 'Mixed', 'FM']
-                                    xyz_entry['PULSE_FORM'] = pulse_forms[p % len(pulse_forms)]
-                        
-                        # Add missing HDR data
-                        if 'HDR' not in self.data_new[f]:
-                            self.data_new[f]['HDR'] = []
-                            for p in range(len(self.data_new[f].get('XYZ', []))):
-                                self.data_new[f]['HDR'].append({
-                                    'echoSounderID': 712,
-                                    'dgdatetime': datetime.datetime.now()
-                                })
-                        else:
-                            # Ensure each HDR entry has required fields
-                            for p in range(len(self.data_new[f]['HDR'])):
-                                if 'echoSounderID' not in self.data_new[f]['HDR'][p]:
-                                    self.data_new[f]['HDR'][p]['echoSounderID'] = 712
-                                if 'dgdatetime' not in self.data_new[f]['HDR'][p]:
-                                    self.data_new[f]['HDR'][p]['dgdatetime'] = datetime.datetime.now()
-                        
-                        # Add missing IP data
-                        if 'IP' not in self.data_new[f]:
-                            self.data_new[f]['IP'] = {
-                                'install_txt': ['SN=0,SWLZ=0,TRAI_TX1X=0;Y=0;Z=0;R=0;P=0;H=0,TRAI_RX1X=0;Y=0;Z=0;R=0;P=0;H=0']
-                            }
-                        
-                        # Add missing IOP data with varied swath modes and frequencies
-                        if 'IOP' not in self.data_new[f]:
-                            # Create varied runtime parameters for better visualization
-                            swath_modes = ['Single Swath', 'Dual Swath (Dynamic)', 'Dual Swath (Fixed)']
-                            frequencies = ['40-100 kHz', '70-100 kHz', '30 kHz', '12 kHz']
-                            
-                            runtime_texts = []
-                            for i in range(len(self.data_new[f].get('XYZ', []))):
-                                swath_mode = swath_modes[i % len(swath_modes)]
-                                freq = frequencies[i % len(frequencies)]
-                                runtime_text = f'Max angle Port: 65\nMax angle Starboard: 65\nMax coverage Port: 500\nMax coverage Starboard: 500\nDual swath: {swath_mode}\nFrequency: {freq}'
-                                runtime_texts.append(runtime_text)
-                            
-                            self.data_new[f]['IOP'] = {
-                                'header': [{'dgdatetime': datetime.datetime.now() + datetime.timedelta(seconds=i)} for i in range(len(self.data_new[f].get('XYZ', [])))],
-                                'runtime_txt': runtime_texts
-                            }
-                    
                     # Sort detections
                     det_new = sortDetectionsCoverage(
-                        self, self.data_new, print_updates=self.print_updates, params_only=False)
+                        self, batch, print_updates=self.print_updates, params_only=False)
                     created = _install_coverage_det(self, det_new)
+                    self.data_new = dict(enumerate([*(self.data_new or {}).values(), *batch.values()]))
+                    self.swath_pkl_sources.update(batch_sources)
                     if created:
                         update_log(self, f"Created new detection dictionary with {len(self.det.get('fname', []))} soundings")
                     else:
