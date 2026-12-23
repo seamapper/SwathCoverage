@@ -5217,6 +5217,7 @@ def _collect_analysis_settings(self):
             'show_colorbar_legend': self.colorbar_chk.isChecked(),
             'show_histogram': self.show_hist_chk.isChecked(),
             'show_coverage_trend': self.show_coverage_trend_chk.isChecked(),
+            'show_speed_depth_plot': self.show_speed_depth_chk.isChecked(),
             'show_reference_filter_text': self.show_ref_fil_chk.isChecked() if hasattr(self, 'show_ref_fil_chk') else False,
             'show_specification_lines': self.spec_chk.isChecked() if hasattr(self, 'spec_chk') else False,
             'show_spec_legend': self.show_spec_legend_chk.isChecked() if hasattr(self, 'show_spec_legend_chk') else False,
@@ -5333,6 +5334,7 @@ def save_settings_info(self, save_dir, save_name):
             f.write(f"Show Colorbar/Legend: {self.colorbar_chk.isChecked()}\n")
             f.write(f"Show Histogram: {self.show_hist_chk.isChecked()}\n")
             f.write(f"Show Coverage Trend: {self.show_coverage_trend_chk.isChecked()}\n")
+            f.write(f"Show Depth vs. Speed Plot: {self.show_speed_depth_chk.isChecked()}\n")
             f.write(f"Show Swath Data: {self.show_data_chk.isChecked()}\n")
             f.write(f"Show Archive Data: {self.show_data_chk_arc.isChecked()}\n")
             f.write(f"Top Data: {self.top_data_cbox.currentText()}\n")
@@ -5548,6 +5550,8 @@ def _apply_analysis_settings(self, payload):
         self.show_ref_fil_chk.setChecked(bool(plot_settings.get('show_reference_filter_text')))
     if hasattr(self, 'spec_chk') and plot_settings.get('show_specification_lines') is not None:
         self.spec_chk.setChecked(bool(plot_settings.get('show_specification_lines')))
+    if plot_settings.get('show_speed_depth_plot') is not None:
+        self.show_speed_depth_chk.setChecked(bool(plot_settings.get('show_speed_depth_plot')))
     if hasattr(self, 'show_spec_legend_chk') and plot_settings.get('show_spec_legend') is not None:
         self.show_spec_legend_chk.setChecked(bool(plot_settings.get('show_spec_legend')))
     if hasattr(self, 'match_data_cmodes_chk') and plot_settings.get('apply_color_modes_to_data_plots') is not None:
@@ -6154,6 +6158,7 @@ def load_spec_files(self, fnames_new_spec):
     if not hasattr(self, 'spec_colors'):
         self.spec_colors = {}
     
+    had_spec = bool(self.spec)
     fnames_new_spec = sorted({os.path.normpath(str(p)) for p in fnames_new_spec})
     
     for file_path in fnames_new_spec:
@@ -6209,6 +6214,10 @@ def load_spec_files(self, fnames_new_spec):
             update_log(self, f'Added {list_name} to Specification Curves list')
 
     self.spec_chk.setChecked(True)
+    # Turn the legend on with the first curve only, so switching it off sticks when more are added. An analysis
+    # group import (_defer_plot_refresh) has already restored the saved legend setting.
+    if self.spec and not had_spec and not getattr(self, '_defer_plot_refresh', False):
+        self.show_spec_legend_chk.setChecked(True)
     refresh_plot(self, call_source='load_spec')
 
 
@@ -9620,10 +9629,22 @@ def plot_speed_vs_depth(self):
 
 
 def update_speed_plot_layout(self):
-    """Stack the two Speed plots (60/40) and leave room for the depth mode legend beside the lower one."""
+    """Stack the two Speed plots (60/40) with room for the depth mode legend beside the lower one.
+
+    With 'Depth vs. speed plot' unchecked, the lower plot is hidden and the upper one fills the figure.
+    """
     if not hasattr(self, 'speed_depth_ax'):
         return
     fig = self.speed_figure
+    chk = getattr(self, 'show_speed_depth_chk', None)
+    show_depth_plot = chk is None or chk.isChecked()
+    self.speed_depth_ax.set_visible(show_depth_plot)
+    if not show_depth_plot:
+        gs = gridspec.GridSpec(1, 1, figure=fig, left=0.07, right=0.97, bottom=0.07, top=0.93)
+        self.speed_ax.set_position(gs[0].get_position(fig))
+        self.speed_ax.set_subplotspec(gs[0])
+        return
+
     gs = gridspec.GridSpec(2, 1, figure=fig, left=0.07, right=0.97, bottom=0.07, top=0.93,
                            height_ratios=[3, 2], hspace=0.22)
     for i, ax in enumerate((self.speed_ax, self.speed_depth_ax)):

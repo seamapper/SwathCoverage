@@ -837,6 +837,11 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._on_filter_line_edit_return(tb)
 
+    def _update_speed_depth_visibility(self, _checked=None):
+        """Show or hide the lower Speed plot right away; it is already drawn, so no plot refresh is needed."""
+        update_speed_plot_layout(self)
+        self.speed_canvas.draw_idle()
+
     def _schedule_filter_update(self, sender=None, delay_ms=5000):
         """Debounce plot refreshes for checkboxes, comboboxes, and radio buttons.
 
@@ -2450,20 +2455,20 @@ class MainWindow(QtWidgets.QMainWindow):
         # add point size and opacity comboboxes
         self.pt_size_cbox = ComboBox([str(pt) for pt in range(1,11)], 45, 20, 'pt_size_cbox', 'Select point size')
         self.pt_size_cbox.setCurrentIndex(4)
-        pt_size_lbl = Label('Point size:', width=80,
+        pt_size_lbl = Label('Point size:', width=64,
                             alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
-        pt_size_lbl.setFixedWidth(80)
+        pt_size_lbl.setFixedWidth(64)
         pt_size_layout = BoxLayout([pt_size_lbl, self.pt_size_cbox], 'h')
 
-        pt_alpha_lbl = Label('Opacity (%):', width=80,
+        pt_alpha_lbl = Label('Opacity (%):', width=72,
                              alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
-        pt_alpha_lbl.setFixedWidth(80)
+        pt_alpha_lbl.setFixedWidth(72)
         self.pt_alpha_cbox = ComboBox([str(10 * pt) for pt in range(1,11)], 45, 20, 'pt_alpha_cbox', 'Select opacity')
         self.pt_alpha_cbox.setCurrentIndex(self.pt_alpha_cbox.count() - 1)
         pt_alpha_layout = BoxLayout([pt_alpha_lbl, self.pt_alpha_cbox], 'h')
         pt_param_gb = GroupBox(
             'Point style',
-            BoxLayout([pt_size_layout, pt_alpha_layout], 'v'),
+            BoxLayout([pt_alpha_layout, pt_size_layout], 'h'),
             False, False, 'pt_param_gb')
 
         # add custom plot axis limits
@@ -2805,13 +2810,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show_coverage_trend_chk = CheckBox('Show Coverage Trend', False, 'show_cov_trend_chk',
                                                 'When checked, display the coverage trend points on the depth plot.')
 
-        overlay_chk_layout = BoxLayout(
-            [self.show_ref_fil_chk, self.grid_lines_toggle_chk, self.colorbar_chk,
-             self.show_hist_chk, self.spec_chk, self.show_spec_legend_chk],
-            'v')
+        self.show_speed_depth_chk = CheckBox('Depth vs. speed plot', True, 'show_speed_depth_chk',
+                                             'Show the depth vs. speed plot (colored by depth mode) below the main '
+                                             'plot on the Speed tab.\n\nWhen unchecked, the main speed plot fills '
+                                             'the tab.')
+        self.show_speed_depth_chk.toggled.connect(self._update_speed_depth_visibility)
+
+        overlay_chk_layout = QtWidgets.QGridLayout()
+        overlay_chk_layout.setHorizontalSpacing(4)
+        for row, (left_chk, right_chk) in enumerate([(self.show_ref_fil_chk, self.grid_lines_toggle_chk),
+                                                     (self.spec_chk, self.colorbar_chk),
+                                                     (self.show_spec_legend_chk, self.show_hist_chk)]):
+            overlay_chk_layout.addWidget(left_chk, row, 0)
+            overlay_chk_layout.addWidget(right_chk, row, 1)
         overlays_gb = GroupBox(
             'Overlays',
-            BoxLayout([overlay_chk_layout, self.angle_lines_gb, self.n_wd_lines_gb], 'v'),
+            BoxLayout([overlay_chk_layout, self.angle_lines_gb, self.n_wd_lines_gb, self.show_speed_depth_chk], 'v'),
             False, False, 'overlays_gb')
 
         data_rate_gb = GroupBox(

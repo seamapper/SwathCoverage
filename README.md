@@ -184,7 +184,7 @@ Controls are grouped by task, from top to bottom:
 - **Point style**: point size and opacity
 - **Color scale**: **Scale colormap to** (All data | Filtered data | Fixed limits | Custom Plot); Min/Max color-limit fields apply when **Fixed limits** is selected
 - **Axis limits** (checkable, off by default): depth min/max, swath width, data rate, and ping interval. Limit boxes auto-fill from loaded data; values apply on **Enter**
-- **Overlays**: grid lines, colorbar/legend (semi-transparent white mask behind discrete legends and continuous colorbars), histogram, specification lines and spec-curve legend, reference/filter text; checkable **Angle lines** and **N×WD lines** (labels near 90% along each ray; semi-transparent white label backgrounds)
+- **Overlays**: grid lines, colorbar/legend (semi-transparent white mask behind discrete legends and continuous colorbars), histogram, specification lines and spec-curve legend, reference/filter text; checkable **Angle lines** and **N×WD lines** (labels near 90% along each ray; semi-transparent white label backgrounds); **Depth vs. speed plot** (on by default) shows or hides the lower plot on the Speed tab
 - **Data Rate / Timing**: apply color modes to Data Rate / Timing plots; Data Rate colormap (enabled when color modes are applied)
 
 **Show Coverage Trend** is on the **Trend** tab only.
