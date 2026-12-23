@@ -158,7 +158,7 @@ Long-running operations (**Calculate Coverage**, **Scan Parameters Only**, **Con
 | Pulse Form | CW vs. FM pulse form over time | Always (blank with an on-plot notice for **GSF-only** sessions) |
 | Swath Mode | Single vs. Dual swath over time | Always |
 | Frequency | Operating frequency over time | Always (blank with an on-plot notice for **GSF-only** sessions) |
-| Speed | Swath width vs depth, colored by vessel speed (knots) from nav SOG | Only for raw **KMALL/ALL** sessions with **no GSF** (hidden for GSF-only and mixed GSF + KMALL/ALL) |
+| Speed | Top: swath width vs depth, colored by vessel speed (knots) from nav SOG. Bottom: depth vs speed, one point per ping, colored by depth mode | Only for raw **KMALL/ALL** sessions with **no GSF** (hidden for GSF-only and mixed GSF + KMALL/ALL) |
 | Data Rate | Data acquisition rate over time | Always |
 | Timing | Ping interval / timing analysis | Only when **Extract Timing** is enabled during raw Kongsberg coverage calculation |
 | Parameters | Search controls + runtime parameter change table | Only when raw KMALL/ALL files are loaded in **Raw Swath Sources** |
@@ -172,7 +172,7 @@ When only Swath PKL or Archive PKL data are loaded, the **Data Rate** and **Timi
 
 When only GSF data are plotted, **Depth Mode**, **Pulse Form**, and **Frequency** show *“This plot type is not supported with GSF files.”* **Export Analysis** skips those three images for GSF-only sessions.
 
-The **Speed** tab uses the same figure layout/dimensions as the Depth plot (without the optional histogram). Speed comes from navigation SOG (`.kmall` `#SPO`, `.all` Position SOG). **Export Analysis** writes a Speed PNG only when that plot was generated (KMALL/ALL without GSF); otherwise it does not attempt a Speed export.
+The **Speed** tab has two plots in one figure of the same dimensions as the Depth plot. The lower plot shows speed against the mean depth of each ping's outermost port and starboard soundings that pass the filters. Its points use the same colors as the Depth Mode plot; the upper plot is colored by speed on the Viridis scale. Speed comes from navigation SOG (`.kmall` `#SPO`, `.all` Position SOG). **Export Analysis** writes a Speed PNG only when that plot was generated (KMALL/ALL without GSF); otherwise it does not attempt a Speed export.
 
 ### Right Panel — Controls (3 tabs, 300 px wide)
 
@@ -381,7 +381,7 @@ GSF files from other sonar vendors can be imported for coverage (depth / width /
 4. **Pulse Form**: Continuous Wave (CW) vs. Frequency Modulated (FM) pulse forms — not supported for GSF-only sessions
 5. **Swath Mode**: Single vs. Dual swath operation
 6. **Frequency**: Operating frequency over time — not supported for GSF-only sessions
-7. **Speed**: Swath width vs depth colored by vessel speed (knots) from nav SOG — KMALL/ALL only; tab hidden (and not exported) for GSF or mixed GSF + KMALL/ALL; same export dimensions as Depth
+7. **Speed**: Swath width vs depth colored by vessel speed (knots) from nav SOG, with depth vs speed colored by depth mode below it — KMALL/ALL only; tab hidden (and not exported) for GSF or mixed GSF + KMALL/ALL; same export dimensions as Depth
 8. **Data Rate**: Data acquisition rate over time
 9. **Timing**: Ping interval and timing analysis (shown only when **Extract Timing** is enabled for raw Kongsberg processing)
 10. **Parameters**: Runtime parameter change table with highlighted diffs (shown only when raw KMALL/ALL files are loaded)

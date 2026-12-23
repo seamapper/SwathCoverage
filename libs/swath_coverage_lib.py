@@ -58,6 +58,7 @@ from matplotlib import colors
 from matplotlib import colorbar
 from matplotlib import patches
 from matplotlib import transforms
+from matplotlib.backends.backend_agg import RendererAgg
 
 from scipy.interpolate import interp1d, UnivariateSpline
 from time import process_time
@@ -571,7 +572,7 @@ def init_all_axes(self):
     # Set toolbar coordinate display to 3 decimal places (no scientific notation)
     for ax in [getattr(self, a, None) for a in [
             'swath_ax', 'hist_ax', 'backscatter_ax', 'pingmode_ax', 'pulseform_ax',
-            'swathmode_ax', 'frequency_ax', 'speed_ax', 'data_rate_ax1', 'data_rate_ax2', 'time_ax1']]:
+            'swathmode_ax', 'frequency_ax', 'speed_ax', 'speed_depth_ax', 'data_rate_ax1', 'data_rate_ax2', 'time_ax1']]:
         _set_axis_coord_format_3dec(ax)
     # self.cbar_dict = {'swath': {'cax': self.cbar_ax1, 'ax': self.swath_ax, 'clim': self.clim, 'loc': 1, 'tickloc': 'left'},
     # 				  'data_rate': {'cax': self.cbar_ax2, 'ax': self.data_rate_ax1, 'clim': self.clim, 'loc': 2, 'tickloc': 'right'},
@@ -668,8 +669,12 @@ def init_frequency_ax(self):  # set initial frequency parameters
 
 
 def init_speed_ax(self):  # set initial speed plot parameters
-    self.speed_ax = self.speed_figure.add_subplot(111)
+    # top: swath width vs. depth colored by speed; bottom: depth vs. speed colored by depth mode
+    self.speed_ax = self.speed_figure.add_subplot(211)
+    self.speed_depth_ax = self.speed_figure.add_subplot(212)
     self.speed_clim = [0.0, 12.0]
+    # the depth mode legend has a fixed width in points, so the bottom plot is refit when the canvas is resized
+    self.speed_figure.canvas.mpl_connect('resize_event', lambda event: update_speed_plot_layout(self))
 
 
 def init_data_ax(self):  # set initial data rate plot parameters
@@ -1037,6 +1042,8 @@ def update_speed_tab_visibility(self):
     if not show_speed and speed_vis_changed and hasattr(self, 'speed_ax'):
         _clear_cbar_for_axis(self, self.speed_ax)
         self.speed_ax.clear()
+        if hasattr(self, 'speed_depth_ax'):
+            self.speed_depth_ax.clear()
         if hasattr(self, 'speed_canvas'):
             self.speed_canvas.draw_idle()
 
@@ -1082,6 +1089,25 @@ def refresh_plot(self, print_time=True, call_source=None, sender=None, validate_
     if getattr(self, '_defer_plot_refresh', False) and call_source != 'import_analysis_group':
         return
 
+    # Log updates process Qt events, so a scheduled refresh or a click can land here while a refresh is running.
+    # Running it now would draw every data set twice; run it once the current refresh is done instead.
+    if getattr(self, '_plot_refresh_running', False):
+        self._plot_refresh_pending = dict(print_time=print_time, call_source=call_source, sender=sender,
+                                          validate_filters=validate_filters)
+        return
+
+    self._plot_refresh_running = True
+    self._plot_refresh_pending = None
+    try:
+        _refresh_plot_with_committed_filters(self, print_time, call_source, sender, validate_filters)
+    finally:
+        self._plot_refresh_running = False
+    pending, self._plot_refresh_pending = self._plot_refresh_pending, None
+    if pending is not None:
+        refresh_plot(self, **pending)
+
+
+def _refresh_plot_with_committed_filters(self, print_time, call_source, sender, validate_filters):
     filter_text_drafts = None
     if hasattr(self, '_apply_committed_filter_text'):
         filter_text_drafts = self._apply_committed_filter_text()
@@ -1347,6 +1373,12 @@ def _refresh_plot_impl(self, print_time=True, call_source=None, sender=None, val
             except:
                 # DEBUG: failed to plot archive frequency
                 pass
+
+    if should_show_speed_tab(self):
+        try:
+            plot_speed_vs_depth(self)  # one plot of all new and archive pings passed by plot_speed
+        except Exception as e:
+            update_log(self, f'Failed to plot depth vs. speed: {str(e)}')
 
     plot_hist(self)  # plot histogram of soundings versus depth
     update_axes(self)  # update axes to fit all loaded data
@@ -3864,6 +3896,9 @@ def update_axes(self):
     self.frequency_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set frequency yaxis to same as swath_ax
     if hasattr(self, 'speed_ax'):
         self.speed_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)
+    if hasattr(self, 'speed_depth_ax'):  # depth is on the x axis of this plot
+        self.speed_depth_ax.set_xlim(z_min_limit, self.swath_ax_margin * self.z_max)
+        self.speed_depth_ax.set_ylim(0, self.swath_ax_margin * _max_plotted_speed(self))
     self.data_rate_ax1.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set data rate yaxis to same as swath_ax
     self.data_rate_ax2.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set ping rate yaxis to same as swath_ax
     self.hist_ax.set_ylim(z_min_limit, self.swath_ax_margin * self.z_max)  # set hist axis to same as swath_ax
@@ -3916,6 +3951,9 @@ def update_axes(self):
     self.frequency_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
     if hasattr(self, 'speed_ax'):
         self.speed_ax.set(xlabel='Swath Coverage (m)', ylabel='Depth (m)')
+    if hasattr(self, 'speed_depth_ax'):
+        self.speed_depth_ax.set(xlabel='Depth (m, mean of outermost port and stbd soundings)', ylabel='Speed (kn)')
+        self.speed_depth_ax.set_title('Depth vs. Speed by Depth Mode', fontsize='medium')
     self.hist_ax.set(xlabel='Pings')  #ylabel='Depth (m)')
     self.data_rate_ax1.set(xlabel='Data rate (MB/hr, from ping-to-ping bytes/s)', ylabel='Depth (m)')
     self.data_rate_ax2.set(xlabel='Ping interval (s, first swath of ping cycle)', ylabel='Depth (m)')
@@ -4164,10 +4202,7 @@ def update_other_plot_layouts(self):
     self.frequency_ax.set_position(gs_frequency[0].get_position(self.frequency_figure))
     self.frequency_ax.set_subplotspec(gs_frequency[0])
 
-    if hasattr(self, 'speed_figure') and hasattr(self, 'speed_ax'):
-        gs_speed = gridspec.GridSpec(1, 1, figure=self.speed_figure, left=0.07, right=0.97, bottom=0.07, top=0.93)
-        self.speed_ax.set_position(gs_speed[0].get_position(self.speed_figure))
-        self.speed_ax.set_subplotspec(gs_speed[0])
+    update_speed_plot_layout(self)
 
     # Update data-rate layout (two side-by-side plots) to match top spacing in GUI/export.
     gs_data = gridspec.GridSpec(1, 2, figure=self.data_figure, left=0.07, right=0.97, bottom=0.07, top=0.93, wspace=0.20)
@@ -4191,7 +4226,8 @@ def update_solid_color(self, field):  # launch solid color dialog and assign to 
 def add_grid_lines(self):
     # adjust gridlines for swath, histogram, and data rate plots
     for ax in [self.swath_ax, self.backscatter_ax, self.pingmode_ax, self.pulseform_ax, self.swathmode_ax,
-               self.frequency_ax, getattr(self, 'speed_ax', None), self.hist_ax, self.data_rate_ax1,
+               self.frequency_ax, getattr(self, 'speed_ax', None), getattr(self, 'speed_depth_ax', None),
+               self.hist_ax, self.data_rate_ax1,
                self.data_rate_ax2, self.time_ax1]:
         if ax is None:
             continue
@@ -4569,7 +4605,7 @@ def add_legend(self):
             
             elif params['ax'] == self.swathmode_ax:
                 # Swath mode plot - use actual color mapping if available, otherwise use default
-                if hasattr(self, 'actual_swathmode_c_set'):
+                if getattr(self, 'actual_swathmode_c_set', None):
                     swathmode_c_set = self.actual_swathmode_c_set
                 else:
                     swathmode_c_set = {'Single Swath': 'red', 'Dual Swath': 'blue'}
@@ -4596,7 +4632,7 @@ def add_legend(self):
                 ticklabels = [str(round(10 * float(tick)) / 10) for tick in tickvalues]
                 cbaxes = _cbar_inset_ax(params['ax'], loc=params['loc'])
                 cbar = colorbar.ColorbarBase(
-                    cbaxes, cmap='rainbow', orientation='vertical',
+                    cbaxes, cmap=_SPEED_CMAP, orientation='vertical',
                     norm=colors.Normalize(speed_clim[0], speed_clim[1]),
                     ticks=tickvalues, ticklocation=params['tickloc']
                 )
@@ -4694,6 +4730,10 @@ def _end_export_point_limit(self):
 
 
 def save_plot(self):
+    if getattr(self, '_plot_refresh_running', False):  # figures are only partly drawn
+        update_log(self, 'Plots are still refreshing; please save again when the refresh is done.')
+        return
+
     # save a .PNG of the coverage plot with a suggested figure name based on system info and plot settings
     fig_str_base = 'swath_width_vs_depth_' + self.model_name.replace('MODEL ', 'MODEL_').replace(" ", "") + "_" + \
                    "_".join([s.replace(" ", "_") for s in [self.ship_name, self.cruise_name]]) + \
@@ -4783,6 +4823,10 @@ def save_plot(self):
 
 
 def save_all_plots(self):
+    if getattr(self, '_plot_refresh_running', False):  # figures are only partly drawn
+        update_log(self, 'Plots are still refreshing; please save again when the refresh is done.')
+        return
+
     # save all plots (Depth, Backscatter, Depth Mode, Pulse Form, Swath Mode, Frequency) with settings
     config = load_session_config()
     last_parent_dir = getattr(self, 'last_plot_parent_dir', None) or config.get(
@@ -4917,9 +4961,12 @@ def save_all_plots(self):
                 ax.set_ylim(ylim)
                 ax.set_autoscale_on(False)
                 # Re-apply gridspec layout like Depth plot does
-                gs = gridspec.GridSpec(1, 1, figure=figure, left=0.07, right=0.97, bottom=0.07, top=0.93)
-                ax.set_position(gs[0].get_position(figure))
-                ax.set_subplotspec(gs[0])
+                if plot_type == 'Speed':  # two plots in this figure
+                    update_speed_plot_layout(self)
+                else:
+                    gs = gridspec.GridSpec(1, 1, figure=figure, left=0.07, right=0.97, bottom=0.07, top=0.93)
+                    ax.set_position(gs[0].get_position(figure))
+                    ax.set_subplotspec(gs[0])
             elif plot_type == 'Timing':
                 # Keep export layout for Timing tab consistent with GUI spacing.
                 gs_timing = gridspec.GridSpec(1, 1, figure=figure, left=0.07, right=0.97, bottom=0.07, top=0.93)
@@ -5686,7 +5733,8 @@ def import_analysis_group(self):
 
 
 def clear_plot(self):
-    # clear plot and reset bounds
+    # clear plot and reset bounds; the plot_* functions must not clear their axes, because they run once per
+    # data set (new data and each archive) and would erase the data sets already drawn
     self.swath_ax.clear()
     self.hist_ax.clear()
     self.backscatter_ax.clear()
@@ -5699,6 +5747,12 @@ def clear_plot(self):
         self.frequency_ax.clear()
     if hasattr(self, 'speed_ax'):
         self.speed_ax.clear()
+    if hasattr(self, 'speed_depth_ax'):
+        self.speed_depth_ax.clear()
+    self._speed_scatters = []  # speed-colored scatters sharing one color scale
+    self._speed_depth_points = []  # (depth modes, depths, speeds) for each data set
+    self._spec_line_axes = set()  # axes that already have spec lines, see _add_spec_lines_once
+    self.actual_swathmode_c_set = {}  # swath mode colors of all plotted data sets, for the legend
     self.data_rate_ax1.clear()
     self.data_rate_ax2.clear()
     self.x_max = 1
@@ -6192,6 +6246,13 @@ def add_spec_lines(self):
     # add the specification lines to the plot, if loaded
     if self.spec_chk.isChecked():  # plot spec lines if checked
         add_spec_lines_to_plot(self, self.swath_ax)
+
+
+def _add_spec_lines_once(self, ax):
+    """Add spec lines with the first data set drawn on ax since clear_plot."""
+    if ax not in self._spec_line_axes:
+        self._spec_line_axes.add(ax)
+        add_spec_lines_to_plot(self, ax)
 
 
 def add_spec_lines_to_plot(self, ax):
@@ -8500,9 +8561,6 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
 
     # plot the data on the backscatter canvas
     if len(z_all) > 0:
-        # clear the backscatter axis
-        self.backscatter_ax.clear()
-        
         # plot the backscatter data
         if cmode == 'backscatter':
             self.h_backscatter = self.backscatter_ax.scatter(y_all, z_all, s=self.pt_size, c=c_all,
@@ -8517,7 +8575,7 @@ def plot_backscatter(self, det, is_archive=False, print_updates=False, det_name=
 
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.backscatter_ax, is_archive)
-        add_spec_lines_to_plot(self, self.backscatter_ax)
+        _add_spec_lines_once(self, self.backscatter_ax)
         add_grid_lines(self)
 
     return len(z_all)
@@ -8690,7 +8748,6 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
         self.fnames_all = np.asarray(fname_all)[filter_idx].tolist()
 
         if len(z_all) > 0:
-            self.pingmode_ax.clear()
             self.h_pingmode = self.pingmode_ax.scatter(y_all, z_all, s=self.pt_size, c=c_all_numeric,
                                                        marker='o', alpha=self.pt_alpha, linewidths=0,
                                                        cmap=pingmode_cmap, vmin=pingmode_clim[0], vmax=pingmode_clim[1])
@@ -8703,7 +8760,6 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
         c_all = np.asarray(c_all)[filter_idx].tolist()
         self.fnames_all = np.asarray(fname_all)[filter_idx].tolist()
         if len(z_all) > 0:
-            self.pingmode_ax.clear()
             solid_color = colors.hex2color([self.color.name(), self.color_arc.name()][int(is_archive)])
             solid_color_array = np.tile(np.asarray(solid_color), (len(y_all), 1))
             self.h_pingmode = self.pingmode_ax.scatter(y_all, z_all, s=self.pt_size, c=solid_color_array,
@@ -8711,7 +8767,7 @@ def plot_pingmode(self, det, is_archive=False, print_updates=False, det_name='de
 
     # Add overlays and helpers like the depth plot
     add_plot_features(self, self.pingmode_ax, is_archive)
-    add_spec_lines_to_plot(self, self.pingmode_ax)
+    _add_spec_lines_once(self, self.pingmode_ax)
     add_grid_lines(self)
 
     return len(z_all) 
@@ -8893,9 +8949,6 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
 
     # plot the data on the pulse form canvas
     if len(z_all) > 0:
-        # clear the pulse form axis
-        self.pulseform_ax.clear()
-        
         # plot the pulse form data
         if cmode == 'pulse_form':
             # Convert string pulse forms to numeric indices for colormap
@@ -8918,7 +8971,7 @@ def plot_pulseform(self, det, is_archive=False, print_updates=False, det_name='d
 
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.pulseform_ax, is_archive)
-        add_spec_lines_to_plot(self, self.pulseform_ax)
+        _add_spec_lines_once(self, self.pulseform_ax)
         add_grid_lines(self)
 
     return len(z_all)
@@ -9089,11 +9142,13 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
         
         # Create a dynamic color mapping based on actual modes present
         # Use the predefined colors for known modes, default to gray for unknown modes
-        actual_c_set = {}
+        actual_c_set = dict(self.actual_swathmode_c_set)  # start with the data sets already plotted
         available_colors = ["red", "blue", "green", "orange", "purple", "brown", "pink", "gray"]
-        color_idx = 0
+        color_idx = sum(mode not in c_set for mode in actual_c_set)
         
         for mode in unique_modes:
+            if mode in actual_c_set:
+                continue
             if mode in c_set:
                 actual_c_set[mode] = c_set[mode]
             else:
@@ -9150,9 +9205,6 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
 
     # plot the data on the swath mode canvas
     if len(z_all) > 0:
-        # clear the swath mode axis
-        self.swathmode_ax.clear()
-        
         # plot the swath mode data
         if cmode == 'swath_mode':
             self.h_swathmode = self.swathmode_ax.scatter(y_all, z_all, s=self.pt_size, c=c_all,
@@ -9167,7 +9219,7 @@ def plot_swathmode(self, det, is_archive=False, print_updates=False, det_name='d
 
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.swathmode_ax, is_archive)
-        add_spec_lines_to_plot(self, self.swathmode_ax)
+        _add_spec_lines_once(self, self.swathmode_ax)
         add_grid_lines(self)
 
     return len(z_all)
@@ -9334,9 +9386,6 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
 
     # plot the data on the frequency canvas
     if len(z_all) > 0:
-        # clear the frequency axis
-        self.frequency_ax.clear()
-        
         # plot the frequency data
         if cmode == 'frequency':
             self.h_frequency = self.frequency_ax.scatter(y_all, z_all, s=self.pt_size, c=c_all,
@@ -9348,7 +9397,7 @@ def plot_frequency(self, det, is_archive=False, print_updates=False, det_name='d
 
         # Add overlays and helpers like the depth plot
         add_plot_features(self, self.frequency_ax, is_archive)
-        add_spec_lines_to_plot(self, self.frequency_ax)
+        _add_spec_lines_once(self, self.frequency_ax)
         add_grid_lines(self)
 
     return len(z_all)
@@ -9435,6 +9484,8 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
     filter_idx = np.logical_and.reduce(
         (angle_idx, depth_idx, bs_idx, speed_idx, rtp_angle_idx, rtp_cov_idx, real_idx, lasso_keep_idx))
 
+    _collect_speed_depth_points(self, det, z_all, speed_ping, filter_idx, is_archive)
+
     y_all = np.asarray(y_all)[filter_idx].tolist()
     z_all = np.asarray(z_all)[filter_idx].tolist()
     c_all = np.asarray(c_all, dtype=float)[filter_idx]
@@ -9455,20 +9506,24 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
     if len(z_all) == 0:
         return 0
 
-    self.speed_ax.clear()
     if use_speed_color:
         valid = np.isfinite(c_all)
         if np.any(valid):
             c_valid = c_all[valid]
             clim = [float(np.nanmin(c_valid)), float(np.nanmax(c_valid))]
+            for h in self._speed_scatters:  # one color scale for all plotted data sets
+                clim = [min(clim[0], float(np.min(h.get_array()))), max(clim[1], float(np.max(h.get_array())))]
             if clim[0] == clim[1]:
                 clim = [clim[0] - 0.5, clim[1] + 0.5]
             self.speed_clim = clim
+            for h in self._speed_scatters:
+                h.set_clim(*clim)
             self.h_speed = self.speed_ax.scatter(
                 np.asarray(y_all)[valid], np.asarray(z_all)[valid],
                 s=self.pt_size, c=c_valid, marker='o', alpha=self.pt_alpha, linewidths=0,
-                cmap='rainbow', vmin=clim[0], vmax=clim[1]
+                cmap=_SPEED_CMAP, vmin=clim[0], vmax=clim[1]
             )
+            self._speed_scatters.append(self.h_speed)
             if np.any(~valid):
                 self.speed_ax.scatter(
                     np.asarray(y_all)[~valid], np.asarray(z_all)[~valid],
@@ -9492,9 +9547,97 @@ def plot_speed(self, det, is_archive=False, print_updates=False, det_name='detec
         )
 
     add_plot_features(self, self.speed_ax, is_archive)
-    add_spec_lines_to_plot(self, self.speed_ax)
+    _add_spec_lines_once(self, self.speed_ax)
     add_grid_lines(self)
     return len(z_all)
+
+
+_SPEED_CMAP = 'viridis'
+
+
+def _collect_speed_depth_points(self, det, z_all, speed_ping, filter_idx, is_archive):
+    """Store one (depth mode, depth, speed) point per ping for plot_speed_vs_depth.
+
+    Depth is the mean of the ping's port and stbd outermost soundings that passed the filters. z_all and
+    filter_idx hold all port soundings followed by all stbd soundings.
+    """
+    n_ping = len(det['fname'])
+    keep = np.asarray(filter_idx, dtype=bool).reshape(2, n_ping)
+    z = np.where(keep, np.asarray(z_all, dtype=float).reshape(2, n_ping), 0.0)
+    n_kept = keep.sum(axis=0)
+    speed = np.asarray(speed_ping, dtype=float)
+    idx = np.flatnonzero((n_kept > 0) & np.isfinite(speed))
+    if idx.size == 0:
+        return
+    apply_plot_point_limit_settings(self, idx.size, is_archive=is_archive, log_decimation=False)
+    idx = idx[decimation_indices(idx.size, self.dec_fac)]
+    modes = det.get('ping_mode') or []
+    if len(modes) != n_ping:
+        modes = ['NA'] * n_ping
+    self._speed_depth_points.append((np.asarray([_base_mode(modes[i]) for i in idx], dtype=object),
+                                     z.sum(axis=0)[idx] / n_kept[idx], speed[idx]))
+
+
+def _speed_plot_dets(self):
+    """Detection dicts currently shown (new and/or archive)."""
+    dets = []
+    if self.show_data_chk.isChecked() and getattr(self, 'det', None):
+        dets.append(self.det)
+    if self.show_data_chk_arc.isChecked():
+        dets.extend((getattr(self, 'det_archive', None) or {}).values())
+    return [d for d in dets if isinstance(d, dict) and d.get('fname')]
+
+
+def _max_plotted_speed(self):
+    speeds = [float(np.max(s)) for _, _, s in getattr(self, '_speed_depth_points', []) if len(s)]
+    top = max(speeds, default=0.0)
+    return top if top > 0 else 12.0
+
+
+def plot_speed_vs_depth(self):
+    """Plot speed vs depth, one point per ping, colored by depth mode (lower plot on the Speed tab)."""
+    ax = self.speed_depth_ax
+    points = [p for p in self._speed_depth_points if len(p[0])]
+    if not points:
+        dets = _speed_plot_dets(self)
+        if dets and not any(np.any(np.isfinite(np.asarray(d.get('speed_kn') or [np.nan], dtype=float))) for d in dets):
+            ax.text(0.5, 0.5, 'No speed data', transform=ax.transAxes, ha='center', va='center',
+                    fontsize=12, fontweight='bold', color='gray')
+        return
+
+    modes, depth, speed = (np.concatenate(v) for v in zip(*points))
+    c_set, legend_title = _ping_mode_color_set(self, _shown_modes(self, 'ping_mode'))  # same as Depth Mode tab
+    c = np.asarray(_mode_color_indices(modes, c_set))
+    order = np.random.default_rng(0).permutation(len(c))  # mix data sets so the last one does not cover the others
+    ax.scatter(depth[order], speed[order], s=self.pt_size, c=c[order], marker='o', alpha=self.pt_alpha,
+               linewidths=0, cmap=ListedColormap(list(c_set.values())), vmin=0, vmax=len(c_set) - 1)
+
+    has_na = np.any(c == list(c_set).index('NA'))  # includes old archives with no depth mode stored
+    handles = [patches.Patch(color=color, label=mode) for mode, color in c_set.items() if mode != 'NA' or has_na]
+    ax.legend(handles=handles, title=legend_title,  # beside the plot
+              fontsize=self.cbar_font_size, title_fontsize=self.cbar_title_font_size, loc='upper left',
+              bbox_to_anchor=(1.0, 1.0), borderaxespad=0, frameon=False)
+
+
+def update_speed_plot_layout(self):
+    """Stack the two Speed plots (60/40) and leave room for the depth mode legend beside the lower one."""
+    if not hasattr(self, 'speed_depth_ax'):
+        return
+    fig = self.speed_figure
+    gs = gridspec.GridSpec(2, 1, figure=fig, left=0.07, right=0.97, bottom=0.07, top=0.93,
+                           height_ratios=[3, 2], hspace=0.22)
+    for i, ax in enumerate((self.speed_ax, self.speed_depth_ax)):
+        ax.set_position(gs[i].get_position(fig))
+        ax.set_subplotspec(gs[i])
+
+    legend = self.speed_depth_ax.get_legend()
+    if legend is None:
+        return
+    # measure with a small stand-alone renderer; the Qt canvas may be hidden with zero size
+    side_width = legend.get_window_extent(RendererAgg(16, 16, fig.dpi)).width / max(fig.bbox.width, 1)
+    pos = self.speed_depth_ax.get_position()
+    width = max(0.99 - side_width - pos.x0, 0.4)  # keep the plot usable on a very narrow canvas
+    self.speed_depth_ax.set_position([pos.x0, pos.y0, min(width, pos.width), pos.height])
 
 
 def convert_files_to_pickle(self):
