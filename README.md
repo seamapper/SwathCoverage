@@ -108,7 +108,7 @@ python swath_coverage_plotter.py
 
 **Method 2: Windows Executable**
 ```
-Swath_Coverage_Plotter_v2026.30.exe
+Swath_Coverage_Plotter_v2026.31.exe
 ```
 Executables are named `Swath_Coverage_Plotter_v` + version from the code.
 
@@ -341,7 +341,7 @@ build_swath_coverage_exe.bat
 build_kmall_exe.bat
 ```
 
-Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.30.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
+Output is placed in the `dist/` folder, named with the current version (e.g., `Swath_Coverage_Plotter_v2026.31.exe`, `KMALL_to_SwathPKL_Converter_v2026.06.exe`).
 
 For **GSF support in the plotter executable**, place `mbtoolkit/` or `mbtoolkit_gsf/` (with `readers/base/pygsf.py`) next to `SwathCoveragePlotter.spec` before building. The build log reports whether mbtoolkit was included. Without it, the exe still builds but disables `.gsf` handling at runtime.
 
@@ -520,6 +520,7 @@ If an older `.swathcov.idx` file cannot be loaded (for example, because it was p
 ## Version History
 
 ### Swath Coverage Plotter
+- **v2026.31**: **Speed** tab adds a depth vs speed plot (one point per ping, colored by depth mode) and uses the Viridis scale for speed; new and archive data now stay visible together on the Backscatter, Depth Mode, Pulse Form, Swath Mode, Frequency, and Speed plots; overlapping plot refreshes no longer draw data twice; plots cannot be saved while a refresh is running
 - **v2026.30**: Swath PKLs with missing settings show **NA** (gray) instead of assumed modes, frequencies, and runtime limits; Swath PKL and raw soundings from the same source file are counted once; Swath PKL / Archive PKL remove buttons redraw the plots; **Remove All** for specification curves; runtime angle filter and decimation fixes; **Always keep outmost soundings** option and separate point limit for exported plots; semi-transparent colorbar background; filter values apply on Enter or when leaving the field; startup highlighting of the file-loading buttons
 - **v2026.29**: Plot tab regrouped by task (**Plot title**, **Data layers**, **Point style**, **Color scale**, **Axis limits**, **Overlays**, **Data Rate / Timing**); **Show Coverage Trend** lives on the Trend tab only
 - **v2026.27**: Startup opens on **About This Program**; switches to **Depth** after **Calculate Coverage** or **Import Analysis Group**; semi-transparent masks behind plot legends/colorbars and behind swath-angle / water-depth-multiple labels
